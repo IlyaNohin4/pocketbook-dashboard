@@ -13,7 +13,7 @@
 #define TAB_NIGHTSTAND 4
 
 static const char *tab_names[TAB_COUNT] = {
-    "Будильник", "Мировое время", "Секундомер", "Таймер", "Найт-стенд"
+    "Alarm", "World Clock", "Stopwatch", "Timer", "Night Stand"
 };
 
 static ifont *big_font;
@@ -156,11 +156,11 @@ static void draw_alarm() {
     alarm_toggle_rect = (irect){40, by, bw, bh};
     FillArea(alarm_toggle_rect.x, alarm_toggle_rect.y, alarm_toggle_rect.w, alarm_toggle_rect.h, alarm_enabled ? BLACK : WHITE);
     DrawRect(alarm_toggle_rect.x, alarm_toggle_rect.y, alarm_toggle_rect.w, alarm_toggle_rect.h, BLACK);
-    center_text(mid_font, alarm_enabled ? WHITE : BLACK, by + 15, alarm_enabled ? "Включён" : "Выключен");
+    center_text(mid_font, alarm_enabled ? WHITE : BLACK, by + 15, alarm_enabled ? "On" : "Off");
 
     alarm_edit_rect = (irect){40, by + bh + 30, bw, bh};
     DrawRect(alarm_edit_rect.x, alarm_edit_rect.y, alarm_edit_rect.w, alarm_edit_rect.h, BLACK);
-    center_text(mid_font, BLACK, alarm_edit_rect.y + 15, "Изменить время");
+    center_text(mid_font, BLACK, alarm_edit_rect.y + 15, "Set Time");
 }
 
 static void alarm_time_entered(char *text) {
@@ -204,7 +204,7 @@ static void check_alarm(struct tm *t) {
             flash_alert();
             char buf[32];
             format_hm(buf, sizeof(buf), alarm_hour, alarm_min);
-            Message(ICON_INFORMATION, "Будильник", buf, 0);
+            Message(ICON_INFORMATION, "Alarm", buf, 0);
         }
     } else {
         alarm_fired_this_minute = 0;
@@ -228,8 +228,8 @@ static void check_missed_alarm() {
         char hm[32];
         format_hm(hm, sizeof(hm), alarm_hour, alarm_min);
         char buf[48];
-        snprintf(buf, sizeof(buf), "Пропущен в %s", hm);
-        Message(ICON_WARNING, "Будильник", buf, 0);
+        snprintf(buf, sizeof(buf), "Missed at %s", hm);
+        Message(ICON_WARNING, "Alarm", buf, 0);
     }
 }
 
@@ -244,7 +244,7 @@ static void draw_world() {
     char local_hm[32];
     format_hm(local_hm, sizeof(local_hm), lt->tm_hour, lt->tm_min);
     char hdr[48];
-    snprintf(hdr, sizeof(hdr), "Локальное: %s", local_hm);
+    snprintf(hdr, sizeof(hdr), "Local: %s", local_hm);
     DrawString(20, y, hdr);
     y += 40;
     DrawLine(0, y, ScreenWidth(), y, BLACK);
@@ -267,9 +267,9 @@ static void draw_world() {
     world_add_rect = (irect){20, by, bw, 60};
     world_del_rect = (irect){40 + bw, by, bw, 60};
     DrawRect(world_add_rect.x, world_add_rect.y, world_add_rect.w, world_add_rect.h, BLACK);
-    center_text(mid_font, BLACK, by + 15, "+ Добавить");
+    center_text(mid_font, BLACK, by + 15, "+ Add");
     DrawRect(world_del_rect.x, world_del_rect.y, world_del_rect.w, world_del_rect.h, BLACK);
-    center_text(mid_font, BLACK, by + 15, "Удалить последний");
+    center_text(mid_font, BLACK, by + 15, "Remove Last");
 }
 
 static void world_entered(char *text) {
@@ -299,9 +299,9 @@ static void draw_stopwatch() {
     sw_startpause_rect = (irect){20, by, bw, 70};
     sw_reset_rect = (irect){40 + bw, by, bw, 70};
     DrawRect(sw_startpause_rect.x, sw_startpause_rect.y, sw_startpause_rect.w, sw_startpause_rect.h, BLACK);
-    center_text(mid_font, BLACK, by + 20, sw_running ? "Пауза" : "Старт");
+    center_text(mid_font, BLACK, by + 20, sw_running ? "Pause" : "Start");
     DrawRect(sw_reset_rect.x, sw_reset_rect.y, sw_reset_rect.w, sw_reset_rect.h, BLACK);
-    center_text(mid_font, BLACK, by + 20, "Сброс");
+    center_text(mid_font, BLACK, by + 20, "Reset");
 }
 
 /* ---- timer tab ---- */
@@ -318,11 +318,11 @@ static void draw_timer() {
     timer_startpause_rect = (irect){40 + bw, by, bw, 70};
     timer_reset_rect = (irect){60 + bw * 2, by, bw, 70};
     DrawRect(timer_set_rect.x, timer_set_rect.y, timer_set_rect.w, timer_set_rect.h, BLACK);
-    center_text(small_font, BLACK, by + 25, "Задать");
+    center_text(small_font, BLACK, by + 25, "Set");
     DrawRect(timer_startpause_rect.x, timer_startpause_rect.y, timer_startpause_rect.w, timer_startpause_rect.h, BLACK);
-    center_text(small_font, BLACK, by + 25, timer_running ? "Пауза" : "Старт");
+    center_text(small_font, BLACK, by + 25, timer_running ? "Pause" : "Start");
     DrawRect(timer_reset_rect.x, timer_reset_rect.y, timer_reset_rect.w, timer_reset_rect.h, BLACK);
-    center_text(small_font, BLACK, by + 25, "Сброс");
+    center_text(small_font, BLACK, by + 25, "Reset");
 }
 
 static void timer_minutes_entered(char *text) {
@@ -345,7 +345,7 @@ static void timer_fire() {
         FillArea(0, 0, ScreenWidth(), ScreenHeight(), WHITE);
         FullUpdate();
     }
-    Message(ICON_INFORMATION, "Таймер", "Время вышло", 0);
+    Message(ICON_INFORMATION, "Timer", "Time's up", 0);
 }
 
 /* ---- night stand tab ---- */
@@ -444,13 +444,13 @@ static void handle_tap(int x, int y) {
                 redraw(0);
             } else if (point_in(alarm_edit_rect, x, y)) {
                 snprintf(buf, sizeof(buf), "%02d:%02d", alarm_hour, alarm_min);
-                OpenKeyboard("Время будильника (ЧЧ:ММ)", buf, sizeof(buf), KBD_NORMAL, alarm_time_entered);
+                OpenKeyboard("Alarm time (HH:MM)", buf, sizeof(buf), KBD_NORMAL, alarm_time_entered);
             }
             break;
         case TAB_WORLD:
             if (point_in(world_add_rect, x, y)) {
                 buf[0] = 0;
-                OpenKeyboard("Город;смещение (напр. Tokyo;9)", buf, sizeof(buf), KBD_NORMAL, world_entered);
+                OpenKeyboard("City;offset (e.g. Tokyo;9)", buf, sizeof(buf), KBD_NORMAL, world_entered);
             } else if (point_in(world_del_rect, x, y)) {
                 if (world_count > 0) { world_count--; save_config(); }
                 redraw(0);
@@ -475,7 +475,7 @@ static void handle_tap(int x, int y) {
         case TAB_TIMER:
             if (point_in(timer_set_rect, x, y)) {
                 buf[0] = 0;
-                OpenKeyboard("Минут", buf, sizeof(buf), KBD_NUMERIC, timer_minutes_entered);
+                OpenKeyboard("Minutes", buf, sizeof(buf), KBD_NUMERIC, timer_minutes_entered);
             } else if (point_in(timer_startpause_rect, x, y)) {
                 if (timer_remaining > 0) timer_running = !timer_running;
                 redraw(0);
@@ -519,13 +519,13 @@ static void settings_menu_handler(int index) {
 }
 
 static void open_settings_menu() {
-    snprintf(settings_fmt_text, sizeof(settings_fmt_text), "Формат времени: %s", use_24h ? "24ч" : "12ч (AM/PM)");
-    snprintf(settings_interval_text, sizeof(settings_interval_text), "Обновление экрана: раз в %d мин",
+    snprintf(settings_fmt_text, sizeof(settings_fmt_text), "Time format: %s", use_24h ? "24h" : "12h (AM/PM)");
+    snprintf(settings_interval_text, sizeof(settings_interval_text), "Screen update: every %d min",
              update_interval_sec / 60);
-    snprintf(settings_refresh_text, sizeof(settings_refresh_text), "Полный refresh: каждые %d обновлений",
+    snprintf(settings_refresh_text, sizeof(settings_refresh_text), "Full refresh: every %d updates",
              full_refresh_every);
 
-    settings_items[0] = (imenu){ITEM_HEADER, 0, "Настройки часов", NULL};
+    settings_items[0] = (imenu){ITEM_HEADER, 0, "Clock Settings", NULL};
     settings_items[1] = (imenu){ITEM_ACTIVE, 1, settings_fmt_text, NULL};
     settings_items[2] = (imenu){ITEM_ACTIVE, 2, settings_interval_text, NULL};
     settings_items[3] = (imenu){ITEM_ACTIVE, 3, settings_refresh_text, NULL};
@@ -538,9 +538,14 @@ static void open_settings_menu() {
 static int main_handler(int type, int par1, int par2) {
     switch (type) {
         case EVT_INIT:
-            big_font = OpenFont(DEFAULTFONTB, 64, 1);
-            mid_font = OpenFont(DEFAULTFONT, 28, 1);
-            small_font = OpenFont(DEFAULTFONT, 22, 1);
+            /* Literal font names, not the DEFAULTFONT/iv_get_default_font()
+               macros: that function may not exist on older firmware, and an
+               unresolved symbol means the whole binary fails to launch
+               silently (no error dialog at all). These plain family names
+               have been valid since the earliest SDK versions. */
+            big_font = OpenFont("LiberationSans-Bold", 64, 1);
+            mid_font = OpenFont("LiberationSans", 28, 1);
+            small_font = OpenFont("LiberationSans", 22, 1);
             load_config();
             timer_remaining = timer_total;
             redraw(1);
