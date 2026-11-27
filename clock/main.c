@@ -24,7 +24,11 @@ static int current_tab = TAB_NIGHTSTAND;
 static int tab_bar_h = 70;
 
 static int updates_since_full = 0;
-#define FULL_REFRESH_EVERY 10
+
+/* ---- user-configurable settings ---- */
+static int use_24h = 1;              /* 1 = 24h format, 0 = 12h with AM/PM */
+static int update_interval_sec = 60; /* how often passive tabs redraw */
+static int full_refresh_every = 10;  /* partial updates between full e-ink refreshes */
 
 /* ---- alarm state ---- */
 static int alarm_enabled = 0;
@@ -61,6 +65,9 @@ static void load_config() {
         if (sscanf(line, "alarm_enabled=%d", &alarm_enabled) == 1) continue;
         if (sscanf(line, "alarm_hour=%d", &alarm_hour) == 1) continue;
         if (sscanf(line, "alarm_min=%d", &alarm_min) == 1) continue;
+        if (sscanf(line, "use_24h=%d", &use_24h) == 1) continue;
+        if (sscanf(line, "update_interval_sec=%d", &update_interval_sec) == 1) continue;
+        if (sscanf(line, "full_refresh_every=%d", &full_refresh_every) == 1) continue;
         char name[24]; int off;
         if (sscanf(line, "world=%23[^;];%d", name, &off) == 2 && world_count < MAX_WORLD) {
             strncpy(world[world_count].name, name, sizeof(world[world_count].name) - 1);
@@ -77,6 +84,9 @@ static void save_config() {
     fprintf(f, "alarm_enabled=%d\n", alarm_enabled);
     fprintf(f, "alarm_hour=%d\n", alarm_hour);
     fprintf(f, "alarm_min=%d\n", alarm_min);
+    fprintf(f, "use_24h=%d\n", use_24h);
+    fprintf(f, "update_interval_sec=%d\n", update_interval_sec);
+    fprintf(f, "full_refresh_every=%d\n", full_refresh_every);
     for (int i = 0; i < world_count; i++) {
         fprintf(f, "world=%s;%d\n", world[i].name, world[i].offset_hours);
     }
@@ -95,6 +105,17 @@ static void center_text(ifont *f, int color, int y, const char *s) {
     SetFont(f, color);
     int w = StringWidth(s);
     DrawString((ScreenWidth() - w) / 2, y, s);
+}
+
+/* format HH:MM respecting the use_24h setting; storage is always 24h internally */
+static void format_hm(char *buf, size_t sz, int hour, int min) {
+    if (use_24h) {
+        snprintf(buf, sz, "%02d:%02d", hour, min);
+    } else {
+        int h12 = hour % 12;
+        if (h12 == 0) h12 = 12;
+        snprintf(buf, sz, "%d:%02d %s", h12, min, hour < 12 ? "AM" : "PM");
+    }
 }
 
 /* ---- tab bar ---- */
@@ -125,7 +146,7 @@ static void draw_tab_bar() {
 /* ---- alarm tab ---- */
 static void draw_alarm() {
     char buf[32];
-    snprintf(buf, sizeof(buf), "%02d:%02d", alarm_hour, alarm_min);
+    format_hm(buf, sizeof(buf), alarm_hour, alarm_min);
     center_text(big_font, BLACK, 60, buf);
 
     int w = ScreenWidth();
@@ -182,7 +203,7 @@ static void check_alarm(struct tm *t) {
             /* visual alert: no guaranteed speaker, so flash the screen */
             flash_alert();
             char buf[32];
-            snprintf(buf, sizeof(buf), "%02d:%02d", alarm_hour, alarm_min);
+            format_hm(buf, sizeof(buf), alarm_hour, alarm_min);
             Message(ICON_INFORMATION, "Будильник", buf, 0);
         }
     } else {
@@ -204,8 +225,10 @@ static void check_missed_alarm() {
     int alarm_minutes = alarm_hour * 60 + alarm_min;
     if (now_minutes > alarm_minutes) {
         alarm_fired_today = 1;
+        char hm[32];
+        format_hm(hm, sizeof(hm), alarm_hour, alarm_min);
         char buf[48];
-        snprintf(buf, sizeof(buf), "Пропущен в %02d:%02d", alarm_hour, alarm_min);
+        snprintf(buf, sizeof(buf), "Пропущен в %s", hm);
         Message(ICON_WARNING, "Будильник", buf, 0);
     }
 }
@@ -218,8 +241,10 @@ static void draw_world() {
 
     int y = 20;
     SetFont(small_font, BLACK);
+    char local_hm[32];
+    format_hm(local_hm, sizeof(local_hm), lt->tm_hour, lt->tm_min);
     char hdr[48];
-    snprintf(hdr, sizeof(hdr), "Локальное: %02d:%02d", lt->tm_hour, lt->tm_min);
+    snprintf(hdr, sizeof(hdr), "Локальное: %s", local_hm);
     DrawString(20, y, hdr);
     y += 40;
     DrawLine(0, y, ScreenWidth(), y, BLACK);
@@ -229,8 +254,10 @@ static void draw_world() {
         time_t utc = now + local_off_min * 60; /* back to UTC */
         time_t city_time = utc + world[i].offset_hours * 3600;
         struct tm *ct = gmtime(&city_time);
+        char city_hm[32];
+        format_hm(city_hm, sizeof(city_hm), ct->tm_hour, ct->tm_min);
         char line[64];
-        snprintf(line, sizeof(line), "%-16s %02d:%02d (UTC%+d)", world[i].name, ct->tm_hour, ct->tm_min, world[i].offset_hours);
+        snprintf(line, sizeof(line), "%-16s %s (UTC%+d)", world[i].name, city_hm, world[i].offset_hours);
         DrawString(20, y, line);
         y += 36;
     }
@@ -326,7 +353,7 @@ static void draw_nightstand() {
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
     char timebuf[32], datebuf[64];
-    strftime(timebuf, sizeof(timebuf), "%H:%M", t);
+    format_hm(timebuf, sizeof(timebuf), t->tm_hour, t->tm_min);
     strftime(datebuf, sizeof(datebuf), "%A, %d %B %Y", t);
 
     int h = content_h();
@@ -349,7 +376,7 @@ static void redraw(int full) {
     }
     draw_tab_bar();
 
-    if (full || updates_since_full >= FULL_REFRESH_EVERY) {
+    if (full || updates_since_full >= full_refresh_every) {
         FullUpdate();
         updates_since_full = 0;
     } else {
@@ -385,7 +412,7 @@ static void tick() {
     int live_tab = (current_tab == TAB_STOPWATCH && sw_running) ||
                    (current_tab == TAB_TIMER && timer_running);
 
-    if (live_tab || t->tm_sec == 0) {
+    if (live_tab || (second_counter % update_interval_sec == 0)) {
         redraw(0);
     }
 }
@@ -461,6 +488,52 @@ static void handle_tap(int x, int y) {
     }
 }
 
+/* ---- settings menu ---- */
+static imenu settings_items[5];
+static char settings_fmt_text[48];
+static char settings_interval_text[48];
+static char settings_refresh_text[48];
+
+static void settings_menu_handler(int index) {
+    switch (index) {
+        case 1: /* toggle 12/24h */
+            use_24h = !use_24h;
+            save_config();
+            break;
+        case 2: /* cycle update interval: 1 -> 5 -> 15 -> 1 min */
+            if (update_interval_sec == 60) update_interval_sec = 300;
+            else if (update_interval_sec == 300) update_interval_sec = 900;
+            else update_interval_sec = 60;
+            save_config();
+            break;
+        case 3: /* cycle full-refresh-every: 5 -> 10 -> 20 -> 5 */
+            if (full_refresh_every == 5) full_refresh_every = 10;
+            else if (full_refresh_every == 10) full_refresh_every = 20;
+            else full_refresh_every = 5;
+            save_config();
+            break;
+        default:
+            break;
+    }
+    redraw(1);
+}
+
+static void open_settings_menu() {
+    snprintf(settings_fmt_text, sizeof(settings_fmt_text), "Формат времени: %s", use_24h ? "24ч" : "12ч (AM/PM)");
+    snprintf(settings_interval_text, sizeof(settings_interval_text), "Обновление экрана: раз в %d мин",
+             update_interval_sec / 60);
+    snprintf(settings_refresh_text, sizeof(settings_refresh_text), "Полный refresh: каждые %d обновлений",
+             full_refresh_every);
+
+    settings_items[0] = (imenu){ITEM_HEADER, 0, "Настройки часов", NULL};
+    settings_items[1] = (imenu){ITEM_ACTIVE, 1, settings_fmt_text, NULL};
+    settings_items[2] = (imenu){ITEM_ACTIVE, 2, settings_interval_text, NULL};
+    settings_items[3] = (imenu){ITEM_ACTIVE, 3, settings_refresh_text, NULL};
+    settings_items[4] = (imenu){0, 0, NULL, NULL};
+
+    OpenMenu(settings_items, 0, 0, 0, settings_menu_handler);
+}
+
 /* ---- main event handler ---- */
 static int main_handler(int type, int par1, int par2) {
     switch (type) {
@@ -490,6 +563,8 @@ static int main_handler(int type, int par1, int par2) {
             } else if (par1 == KEY_RIGHT) {
                 current_tab = (current_tab + 1) % TAB_COUNT;
                 redraw(1);
+            } else if (par1 == KEY_MENU) {
+                open_settings_menu();
             }
             break;
         case EVT_EXIT:
