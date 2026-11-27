@@ -31,6 +31,8 @@ static int alarm_enabled = 0;
 static int alarm_hour = 7;
 static int alarm_min = 0;
 static int alarm_fired_this_minute = 0;
+static int alarm_fired_today = 0;
+static int alarm_last_check_yday = -1; /* day-of-year the above flag applies to */
 
 /* ---- world clock state ---- */
 #define MAX_WORLD 8
@@ -153,24 +155,58 @@ static void alarm_time_entered(char *text) {
     FullUpdate();
 }
 
+static void flash_alert() {
+    for (int i = 0; i < 4; i++) {
+        FillArea(0, 0, ScreenWidth(), ScreenHeight(), BLACK);
+        FullUpdate();
+        FillArea(0, 0, ScreenWidth(), ScreenHeight(), WHITE);
+        FullUpdate();
+    }
+}
+
+/* reset the "fired today" flag when the day changes */
+static void reset_daily_flag_if_needed(struct tm *t) {
+    if (alarm_last_check_yday != t->tm_yday) {
+        alarm_last_check_yday = t->tm_yday;
+        alarm_fired_today = 0;
+    }
+}
+
 static void check_alarm(struct tm *t) {
     if (!alarm_enabled) return;
+    reset_daily_flag_if_needed(t);
     if (t->tm_hour == alarm_hour && t->tm_min == alarm_min) {
         if (!alarm_fired_this_minute) {
             alarm_fired_this_minute = 1;
+            alarm_fired_today = 1;
             /* visual alert: no guaranteed speaker, so flash the screen */
-            for (int i = 0; i < 4; i++) {
-                FillArea(0, 0, ScreenWidth(), ScreenHeight(), BLACK);
-                FullUpdate();
-                FillArea(0, 0, ScreenWidth(), ScreenHeight(), WHITE);
-                FullUpdate();
-            }
+            flash_alert();
             char buf[32];
             snprintf(buf, sizeof(buf), "%02d:%02d", alarm_hour, alarm_min);
             Message(ICON_INFORMATION, "Будильник", buf, 0);
         }
     } else {
         alarm_fired_this_minute = 0;
+    }
+}
+
+/* called when the app opens/resumes: if the alarm time already passed
+   today and we never caught it live (app was closed or device asleep
+   at that exact minute), tell the user instead of silently skipping it */
+static void check_missed_alarm() {
+    if (!alarm_enabled) return;
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    reset_daily_flag_if_needed(t);
+    if (alarm_fired_today) return;
+
+    int now_minutes = t->tm_hour * 60 + t->tm_min;
+    int alarm_minutes = alarm_hour * 60 + alarm_min;
+    if (now_minutes > alarm_minutes) {
+        alarm_fired_today = 1;
+        char buf[48];
+        snprintf(buf, sizeof(buf), "Пропущен в %02d:%02d", alarm_hour, alarm_min);
+        Message(ICON_WARNING, "Будильник", buf, 0);
     }
 }
 
@@ -435,10 +471,12 @@ static int main_handler(int type, int par1, int par2) {
             load_config();
             timer_remaining = timer_total;
             redraw(1);
+            check_missed_alarm();
             SetHardTimer("clock_tick", tick, 1000);
             break;
         case EVT_SHOW:
             redraw(1);
+            check_missed_alarm();
             break;
         case EVT_POINTERUP:
             handle_tap(par1, par2);
