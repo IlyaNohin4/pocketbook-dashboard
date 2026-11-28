@@ -3,6 +3,29 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <unistd.h>
+
+/* ---- debug logging ----
+   Writes to a plain text file on the device so we can see what happened
+   even when the app was launched by tapping the icon in Explorer (where
+   there is no terminal to watch stdout). Every call opens+closes+flushes
+   immediately so the last line written survives even a hard crash. */
+#define LOG_FILE CONFIGPATH "/clock.log"
+
+static void logmsg(const char *fmt, ...) {
+    FILE *f = fopen(LOG_FILE, "a");
+    if (!f) return;
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    fprintf(f, "[%02d:%02d:%02d] ", t->tm_hour, t->tm_min, t->tm_sec);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
 
 /* ---- layout ---- */
 #define TAB_COUNT 5
@@ -641,11 +664,14 @@ static void open_settings_menu() {
 
 /* ---- main event handler ---- */
 static int main_handler(int type, int par1, int par2) {
+    logmsg("handler: type=%d par1=%d par2=%d", type, par1, par2);
     switch (type) {
         case EVT_INIT:
+            logmsg("EVT_INIT: start");
             screen_w = ScreenWidth();
             screen_h = ScreenHeight();
             tab_bar_h = screen_h / 9;
+            logmsg("EVT_INIT: screen_w=%d screen_h=%d tab_bar_h=%d", screen_w, screen_h, tab_bar_h);
 
             /* Literal font names, not the DEFAULTFONT/iv_get_default_font()
                macros: that function may not exist on older firmware, and an
@@ -655,26 +681,40 @@ static int main_handler(int type, int par1, int par2) {
                proportional to the real screen width/height, not fixed
                pixel constants assumed for a much smaller screen. */
             font_xl = OpenFont("LiberationSans-Bold", screen_w / 7, 1);
+            logmsg("EVT_INIT: font_xl=%p", (void*)font_xl);
             font_lg = OpenFont("LiberationSans-Bold", screen_w / 16, 1);
+            logmsg("EVT_INIT: font_lg=%p", (void*)font_lg);
             font_md = OpenFont("LiberationSans", screen_w / 22, 1);
+            logmsg("EVT_INIT: font_md=%p", (void*)font_md);
             font_tab = OpenFont("LiberationSans", screen_w / 30, 1);
+            logmsg("EVT_INIT: font_tab=%p", (void*)font_tab);
             font_tab_sel = OpenFont("LiberationSans-Bold", screen_w / 30, 1);
+            logmsg("EVT_INIT: font_tab_sel=%p", (void*)font_tab_sel);
 
+            logmsg("EVT_INIT: loading config from %s", LOG_FILE);
             load_config();
+            logmsg("EVT_INIT: config loaded, alarm_count=%d world_count=%d", alarm_count, world_count);
             timer_remaining = timer_total;
+            logmsg("EVT_INIT: calling redraw(1)");
             redraw(1);
+            logmsg("EVT_INIT: redraw done, calling check_missed_alarms");
             check_missed_alarms();
+            logmsg("EVT_INIT: calling SetHardTimer");
             SetHardTimer("clock_tick", tick, 1000);
+            logmsg("EVT_INIT: done");
             break;
         case EVT_SHOW:
+            logmsg("EVT_SHOW: start");
             redraw(1);
             check_missed_alarms();
+            logmsg("EVT_SHOW: done");
             break;
         case EVT_POINTERUP:
             handle_tap(par1, par2);
             break;
         case EVT_KEYPRESS:
             if (par1 == KEY_BACK || par1 == KEY_HOME) {
+                logmsg("EVT_KEYPRESS: BACK/HOME -> CloseApp");
                 CloseApp();
             } else if (par1 == KEY_LEFT) {
                 current_tab = (current_tab + TAB_COUNT - 1) % TAB_COUNT;
@@ -687,14 +727,18 @@ static int main_handler(int type, int par1, int par2) {
             }
             break;
         case EVT_EXIT:
+            logmsg("EVT_EXIT: start");
             ClearTimer(tick);
             save_config();
+            logmsg("EVT_EXIT: done");
             break;
     }
     return 0;
 }
 
 int main() {
+    logmsg("==== main() starting, pid=%d ====", (int)getpid());
     InkViewMain(main_handler);
+    logmsg("==== InkViewMain returned, exiting main() ====");
     return 0;
 }
