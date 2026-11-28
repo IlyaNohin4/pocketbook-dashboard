@@ -167,13 +167,20 @@ static void format_hm(char *buf, size_t sz, int hour, int min) {
     }
 }
 
-/* ---- tab bar ---- */
+/* ---- tab bar ----
+   Drawn at the TOP (y=0..tab_bar_h). Earlier this was at the bottom, but
+   on-device testing showed the touchscreen's y coordinates and the visible
+   panel are offset from each other for this unit/firmware: touches logged
+   near the bottom of the coordinate space land where the user visually
+   sees the top of the screen. Simplest fix without guessing at a 180-degree
+   transform for every draw call: put the bar at the coordinate range that
+   corresponds to the visible top. */
 static void draw_tab_bar() {
     int seg = screen_w / TAB_COUNT;
-    int y0 = screen_h - tab_bar_h;
+    int y0 = 0;
 
     FillArea(0, y0, screen_w, tab_bar_h, WHITE);
-    DrawLine(0, y0, screen_w, y0, BLACK);
+    DrawLine(0, tab_bar_h, screen_w, tab_bar_h, BLACK);
 
     int text_y = y0 + (tab_bar_h - 36) / 2;
 
@@ -197,7 +204,7 @@ static void draw_tab_bar() {
 static void draw_alarm() {
     int margin = screen_w / 24;
     int row_h = screen_h / 11;
-    int y = screen_h / 40;
+    int y = tab_bar_h + screen_h / 40;
 
     SetFont(font_lg, BLACK);
     DrawString(margin, y, "Alarms");
@@ -337,7 +344,7 @@ static void draw_world() {
 
     int margin = screen_w / 24;
     int row_h = screen_h / 14;
-    int y = screen_h / 40;
+    int y = tab_bar_h + screen_h / 40;
 
     SetFont(font_lg, BLACK);
     char local_hm[32];
@@ -363,7 +370,7 @@ static void draw_world() {
     }
 
     int bw = (screen_w - margin * 3) / 2;
-    int by = content_h() - row_h * 2;
+    int by = screen_h - row_h * 2;
     world_add_rect = (irect){margin, by, bw, row_h};
     world_del_rect = (irect){margin * 2 + bw, by, bw, row_h};
     DrawRect(world_add_rect.x, world_add_rect.y, world_add_rect.w, world_add_rect.h, BLACK);
@@ -391,11 +398,11 @@ static void draw_stopwatch() {
     if (sw_running) total += (long)(time(NULL) - sw_started_at);
     char buf[32];
     snprintf(buf, sizeof(buf), "%02ld:%02ld:%02ld", total / 3600, (total / 60) % 60, total % 60);
-    center_text(font_xl, BLACK, content_h() / 3, buf);
+    center_text(font_xl, BLACK, tab_bar_h + content_h() / 3, buf);
 
     int margin = screen_w / 24;
     int bw = (screen_w - margin * 3) / 2;
-    int by = content_h() / 2 + screen_h / 10;
+    int by = tab_bar_h + content_h() / 2 + screen_h / 10;
     int bh = screen_h / 11;
     sw_startpause_rect = (irect){margin, by, bw, bh};
     sw_reset_rect = (irect){margin * 2 + bw, by, bw, bh};
@@ -410,11 +417,11 @@ static void draw_timer() {
     long rem = timer_remaining;
     char buf[32];
     snprintf(buf, sizeof(buf), "%02ld:%02ld:%02ld", rem / 3600, (rem / 60) % 60, rem % 60);
-    center_text(font_xl, BLACK, content_h() / 3, buf);
+    center_text(font_xl, BLACK, tab_bar_h + content_h() / 3, buf);
 
     int margin = screen_w / 24;
     int bw = (screen_w - margin * 4) / 3;
-    int by = content_h() / 2 + screen_h / 10;
+    int by = tab_bar_h + content_h() / 2 + screen_h / 10;
     int bh = screen_h / 11;
     timer_set_rect = (irect){margin, by, bw, bh};
     timer_startpause_rect = (irect){margin * 2 + bw, by, bw, bh};
@@ -465,13 +472,13 @@ static void draw_nightstand() {
              weekday_names[t->tm_wday], t->tm_mday, month_names[t->tm_mon], t->tm_year + 1900);
 
     int h = content_h();
-    center_text(font_xl, BLACK, h / 2 - 100, timebuf);
-    center_text(font_md, BLACK, h / 2 + 60, datebuf);
+    center_text(font_xl, BLACK, tab_bar_h + h / 2 - 100, timebuf);
+    center_text(font_md, BLACK, tab_bar_h + h / 2 + 60, datebuf);
 }
 
 /* ---- master redraw ---- */
 static void redraw(int full) {
-    FillArea(0, 0, screen_w, content_h(), WHITE);
+    FillArea(0, tab_bar_h, screen_w, content_h(), WHITE);
 
     switch (current_tab) {
         case TAB_ALARM: draw_alarm(); break;
@@ -528,7 +535,8 @@ static int point_in(irect r, int x, int y) {
 }
 
 static void handle_tap(int x, int y) {
-    if (y >= screen_h - tab_bar_h) {
+    logmsg("handle_tap: x=%d y=%d current_tab=%d", x, y, current_tab);
+    if (y < tab_bar_h) {
         int seg = screen_w / TAB_COUNT;
         int tab = x / seg;
         if (tab >= 0 && tab < TAB_COUNT && tab != current_tab) {
