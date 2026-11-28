@@ -61,7 +61,8 @@ static irect delete_rect[ROWS_PER_PAGE];
 static irect prev_rect, next_rect;
 
 static int editing_index = -1; /* index into notes[], or -1 for "new note" */
-static char edit_buf[MAX_CONTENT];
+static char edit_title[TITLE_LEN];
+static char edit_body[MAX_CONTENT];
 
 /* ---- screen update strategy ----
    FullUpdate() does a full grayscale flashing refresh - correct but slow,
@@ -93,18 +94,29 @@ static int note_cmp(const void *a, const void *b) {
     return na->mtime > nb->mtime ? -1 : 1; /* newest first */
 }
 
+/* list-row label: the note's title line, or - if the user left the title
+   blank but did write body text - the first line of the body instead.
+   Empty notes (no title, no body) are deleted on save, so this should
+   rarely need the fallback, but a file created outside the app could
+   still be title-less. */
 static void first_line_title(const char *path, char *out, size_t out_sz) {
     FILE *f = fopen(path, "r");
     out[0] = 0;
     if (!f) return;
-    if (fgets(out, (int)out_sz, f)) {
-        size_t len = strlen(out);
-        while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) {
-            out[--len] = 0;
+    char line[300];
+    while (fgets(line, (int)sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = 0;
+        }
+        if (line[0] != 0) {
+            strncpy(out, line, out_sz - 1);
+            out[out_sz - 1] = 0;
+            break;
         }
     }
     fclose(f);
-    if (out[0] == 0) strncpy(out, "(empty note)", out_sz - 1);
+    if (out[0] == 0) strncpy(out, "(untitled)", out_sz - 1);
 }
 
 static void load_notes_list() {
@@ -135,12 +147,26 @@ static void load_notes_list() {
     logmsg("load_notes_list: found %d notes", notes_count);
 }
 
-static void load_note_content(const char *path, char *buf, size_t buf_sz) {
-    buf[0] = 0;
+/* splits a note file's stored "title\nbody..." format into separate
+   title/body buffers, for the two-step title+text editor */
+static void load_note_title_body(const char *path, char *title, size_t title_sz,
+                                  char *body, size_t body_sz) {
+    title[0] = 0;
+    body[0] = 0;
     FILE *f = fopen(path, "r");
     if (!f) return;
-    size_t n = fread(buf, 1, buf_sz - 1, f);
-    buf[n] = 0;
+    if (fgets(title, (int)title_sz, f)) {
+        size_t len = strlen(title);
+        while (len > 0 && (title[len - 1] == '\n' || title[len - 1] == '\r')) {
+            title[--len] = 0;
+        }
+    }
+    size_t n = fread(body, 1, body_sz - 1, f);
+    body[n] = 0;
+    /* the stored format is "title\nbody", so body here starts with the
+       newline that followed the title line - drop it */
+    if (body[0] == '\n') memmove(body, body + 1, n);
+    else if (body[0] == '\r' && body[1] == '\n') memmove(body, body + 2, n - 1);
     fclose(f);
 }
 
@@ -273,11 +299,17 @@ static void draw_list() {
     smart_update();
 }
 
-/* ---- editing ---- */
-static void note_saved(char *text) {
+/* ---- editing: two steps, Title then Text ----
+   A note with no title AND no body is pointless clutter, so it's deleted
+   (or, for a brand-new note, simply never created) rather than left
+   behind as "(empty note)". */
+static void body_entered(char *text) {
+    (void)text; /* text == edit_body, already updated in place */
+
+    int is_empty = (edit_title[0] == 0 && edit_body[0] == 0);
+
     if (editing_index == -1) {
-        /* new note: only create a file if the user actually typed something */
-        if (text[0] != 0) {
+        if (!is_empty) {
             char path[300];
             time_t now = time(NULL);
             int suffix = 0;
@@ -289,27 +321,44 @@ static void note_saved(char *text) {
                 }
                 suffix++;
             } while (access(path, F_OK) == 0 && suffix < 100);
-            save_note_content(path, text);
-            logmsg("note_saved: created %s", path);
+
+            char content[TITLE_LEN + MAX_CONTENT + 2];
+            snprintf(content, sizeof(content), "%s\n%s", edit_title, edit_body);
+            save_note_content(path, content);
+            logmsg("body_entered: created %s", path);
         }
     } else if (editing_index >= 0 && editing_index < notes_count) {
-        save_note_content(notes[editing_index].path, text);
-        logmsg("note_saved: updated %s", notes[editing_index].path);
+        if (is_empty) {
+            remove(notes[editing_index].path);
+            logmsg("body_entered: deleted now-empty %s", notes[editing_index].path);
+        } else {
+            char content[TITLE_LEN + MAX_CONTENT + 2];
+            snprintf(content, sizeof(content), "%s\n%s", edit_title, edit_body);
+            save_note_content(notes[editing_index].path, content);
+            logmsg("body_entered: updated %s", notes[editing_index].path);
+        }
     }
+
     editing_index = -1;
     load_notes_list();
     draw_list();
-    logmsg("note_saved: redraw done");
+    logmsg("body_entered: redraw done");
+}
+
+static void title_entered(char *text) {
+    (void)text; /* text == edit_title, already updated in place */
+    OpenKeyboard("Note text", edit_body, sizeof(edit_body), KBD_NORMAL, body_entered);
 }
 
 static void open_note_editor(int index) {
     editing_index = index;
     if (index == -1) {
-        edit_buf[0] = 0;
+        edit_title[0] = 0;
+        edit_body[0] = 0;
     } else {
-        load_note_content(notes[index].path, edit_buf, sizeof(edit_buf));
+        load_note_title_body(notes[index].path, edit_title, sizeof(edit_title), edit_body, sizeof(edit_body));
     }
-    OpenKeyboard(index == -1 ? "New note" : "Edit note", edit_buf, sizeof(edit_buf), KBD_NORMAL, note_saved);
+    OpenKeyboard("Title", edit_title, sizeof(edit_title), KBD_NORMAL, title_entered);
 }
 
 /* ---- per-row "..." menu (Edit / Delete), native OpenMenu like the
