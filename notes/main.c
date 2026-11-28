@@ -189,7 +189,7 @@ static void draw_list() {
     SetFont(font_title, BLACK);
     const char *title = "NOTES";
     int tw = StringWidth(title);
-    DrawString((screen_w - tw) / 2, (header_h - 44) / 2, title);
+    DrawString((screen_w - tw) / 2, (header_h - font_title->height) / 2, title);
 
     /* "+" accessory, top-right of the header - no box, matches the plain
        icon-only corners of the reference screens */
@@ -197,7 +197,7 @@ static void draw_list() {
     new_rect = (irect){screen_w - plus_w, 0, plus_w, header_h};
     SetFont(font_title, BLACK);
     int pw = StringWidth("+");
-    DrawString(new_rect.x + (new_rect.w - pw) / 2, (header_h - 44) / 2, "+");
+    DrawString(new_rect.x + (new_rect.w - pw) / 2, (header_h - font_title->height) / 2, "+");
 
     DrawLine(0, header_h, screen_w, header_h, BLACK);
 
@@ -230,12 +230,12 @@ static void draw_list() {
         char line[300];
         truncate_to_width(font_row, notes[idx].title, line, sizeof(line), row_rect[i].w - margin * 2);
         SetFont(font_row, BLACK);
-        DrawString(margin, ry + (row_h - 40) / 2, line);
+        DrawString(margin, ry + (row_h - font_row->height) / 2, line);
 
         SetFont(font_small, DGRAY);
         int xw = StringWidth("...");
         DrawString(delete_rect[i].x + (delete_rect[i].w - xw) / 2,
-                   ry + (row_h - 36) / 2, "...");
+                   ry + (row_h - font_small->height) / 2, "...");
 
         DrawLine(0, ry + row_h, screen_w, ry + row_h, BLACK);
     }
@@ -250,8 +250,8 @@ static void draw_list() {
 
     if (total_pages > 1) {
         SetFont(font_row, BLACK);
-        DrawString(prev_rect.x + margin, by + (row_h - 40) / 2, "<");
-        DrawString(next_rect.x + next_rect.w - margin - StringWidth(">"), by + (row_h - 40) / 2, ">");
+        DrawString(prev_rect.x + margin, by + (row_h - font_row->height) / 2, "<");
+        DrawString(next_rect.x + next_rect.w - margin - StringWidth(">"), by + (row_h - font_row->height) / 2, ">");
     }
 
     char pg[32];
@@ -262,7 +262,7 @@ static void draw_list() {
     }
     SetFont(font_small, BLACK);
     int pgw = StringWidth(pg);
-    DrawString((screen_w - pgw) / 2, by + (row_h - 36) / 2, pg);
+    DrawString((screen_w - pgw) / 2, by + (row_h - font_small->height) / 2, pg);
 
     smart_update();
 }
@@ -384,6 +384,26 @@ static int main_handler(int type, int par1, int par2) {
             font_title = OpenFont("LiberationSans-Bold", screen_w / 14, 1);
             font_row = OpenFont("LiberationSans", screen_w / 22, 1);
             font_small = OpenFont("LiberationSans", screen_w / 28, 1);
+            /* Log what actually got loaded - if "LiberationSans" isn't an
+               installed font file on this unit, OpenFont may silently fall
+               back to some built-in default instead of failing, which would
+               explain a font that doesn't match the system apps. */
+            logmsg("EVT_INIT: font_title name=%s family=%s height=%d",
+                   font_title ? font_title->name : "(null)",
+                   font_title ? font_title->family : "(null)",
+                   font_title ? font_title->height : -1);
+            logmsg("EVT_INIT: font_row name=%s family=%s height=%d",
+                   font_row ? font_row->name : "(null)",
+                   font_row ? font_row->family : "(null)",
+                   font_row ? font_row->height : -1);
+            {
+                char **fl = EnumFonts();
+                int fi = 0;
+                while (fl && fl[fi] && fi < 60) {
+                    logmsg("EVT_INIT: installed font[%d]=%s", fi, fl[fi]);
+                    fi++;
+                }
+            }
             logmsg("EVT_INIT: fonts loaded");
 
             mkdir(NOTES_DIR, 0777);
