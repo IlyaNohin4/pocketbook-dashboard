@@ -20,12 +20,17 @@ jobs:
       - name: Build clock.app
         run: docker run --rm --volume="$PWD":/src -w /src/clock pb-apps make
 
+      - name: Build notes.app
+        run: docker run --rm --volume="$PWD":/src -w /src/notes pb-apps make
+
       - name: List build output
-        run: ls -la clock/*.app
+        run: ls -la clock/*.app notes/*.app
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pocketbook-apps-build
-          path: clock/*.app
+          path: |
+            clock/*.app
+            notes/*.app
           if-no-files-found: error
