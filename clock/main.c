@@ -16,12 +16,18 @@ static const char *tab_names[TAB_COUNT] = {
     "Alarm", "World Clock", "Stopwatch", "Timer", "Night Stand"
 };
 
-static ifont *big_font;
-static ifont *mid_font;
-static ifont *small_font;
+/* fonts, sized proportionally to the real screen in EVT_INIT (not fixed
+   pixel constants - those assumed a screen several times smaller than
+   this device's actual 1072x1448) */
+static ifont *font_xl;      /* hero numbers: clock face, stopwatch, timer */
+static ifont *font_lg;      /* list rows, big buttons */
+static ifont *font_md;      /* secondary text, smaller buttons */
+static ifont *font_tab;     /* tab bar labels, unselected */
+static ifont *font_tab_sel; /* tab bar labels, selected (bold) */
 
-static int current_tab = TAB_NIGHTSTAND;
-static int tab_bar_h = 70;
+static int current_tab = TAB_ALARM;
+static int tab_bar_h;    /* set from ScreenHeight() in EVT_INIT */
+static int screen_w, screen_h;
 
 static int updates_since_full = 0;
 
@@ -30,13 +36,22 @@ static int use_24h = 1;              /* 1 = 24h format, 0 = 12h with AM/PM */
 static int update_interval_sec = 60; /* how often passive tabs redraw */
 static int full_refresh_every = 10;  /* partial updates between full e-ink refreshes */
 
-/* ---- alarm state ---- */
-static int alarm_enabled = 0;
-static int alarm_hour = 7;
-static int alarm_min = 0;
-static int alarm_fired_this_minute = 0;
-static int alarm_fired_today = 0;
-static int alarm_last_check_yday = -1; /* day-of-year the above flag applies to */
+/* ---- alarms (multiple, Samsung-Clock-style) ---- */
+#define MAX_ALARMS 8
+typedef struct {
+    int hour, min;
+    int enabled;
+    int fired_this_minute;
+    int fired_today;
+} alarm_t;
+static alarm_t alarms[MAX_ALARMS];
+static int alarm_count = 0;
+static int alarm_last_check_yday = -1;
+static irect alarm_row_toggle[MAX_ALARMS];
+static irect alarm_row_edit[MAX_ALARMS];
+static irect alarm_row_delete[MAX_ALARMS];
+static irect alarm_add_rect;
+static int editing_alarm_index = -1; /* which alarm the keyboard callback should update, or -1 for "new" */
 
 /* ---- world clock state ---- */
 #define MAX_WORLD 8
@@ -62,12 +77,17 @@ static void load_config() {
     if (!f) return;
     char line[128];
     while (fgets(line, sizeof(line), f)) {
-        if (sscanf(line, "alarm_enabled=%d", &alarm_enabled) == 1) continue;
-        if (sscanf(line, "alarm_hour=%d", &alarm_hour) == 1) continue;
-        if (sscanf(line, "alarm_min=%d", &alarm_min) == 1) continue;
         if (sscanf(line, "use_24h=%d", &use_24h) == 1) continue;
         if (sscanf(line, "update_interval_sec=%d", &update_interval_sec) == 1) continue;
         if (sscanf(line, "full_refresh_every=%d", &full_refresh_every) == 1) continue;
+        int h, m, en;
+        if (sscanf(line, "alarm=%d:%d:%d", &h, &m, &en) == 3 && alarm_count < MAX_ALARMS) {
+            alarms[alarm_count].hour = h;
+            alarms[alarm_count].min = m;
+            alarms[alarm_count].enabled = en;
+            alarm_count++;
+            continue;
+        }
         char name[24]; int off;
         if (sscanf(line, "world=%23[^;];%d", name, &off) == 2 && world_count < MAX_WORLD) {
             strncpy(world[world_count].name, name, sizeof(world[world_count].name) - 1);
@@ -81,12 +101,12 @@ static void load_config() {
 static void save_config() {
     FILE *f = fopen(CFG_FILE, "w");
     if (!f) return;
-    fprintf(f, "alarm_enabled=%d\n", alarm_enabled);
-    fprintf(f, "alarm_hour=%d\n", alarm_hour);
-    fprintf(f, "alarm_min=%d\n", alarm_min);
     fprintf(f, "use_24h=%d\n", use_24h);
     fprintf(f, "update_interval_sec=%d\n", update_interval_sec);
     fprintf(f, "full_refresh_every=%d\n", full_refresh_every);
+    for (int i = 0; i < alarm_count; i++) {
+        fprintf(f, "alarm=%d:%d:%d\n", alarms[i].hour, alarms[i].min, alarms[i].enabled);
+    }
     for (int i = 0; i < world_count; i++) {
         fprintf(f, "world=%s;%d\n", world[i].name, world[i].offset_hours);
     }
@@ -94,9 +114,8 @@ static void save_config() {
 }
 
 /* ---- geometry helpers ---- */
-static int content_h() { return ScreenHeight() - tab_bar_h; }
+static int content_h() { return screen_h - tab_bar_h; }
 
-static irect alarm_toggle_rect, alarm_edit_rect;
 static irect world_add_rect, world_del_rect;
 static irect sw_startpause_rect, sw_reset_rect;
 static irect timer_set_rect, timer_startpause_rect, timer_reset_rect;
@@ -104,7 +123,14 @@ static irect timer_set_rect, timer_startpause_rect, timer_reset_rect;
 static void center_text(ifont *f, int color, int y, const char *s) {
     SetFont(f, color);
     int w = StringWidth(s);
-    DrawString((ScreenWidth() - w) / 2, y, s);
+    DrawString((screen_w - w) / 2, y, s);
+}
+
+/* center text within an arbitrary rect, rather than the full screen width */
+static void center_text_in_rect(ifont *f, int color, irect r, const char *s) {
+    SetFont(f, color);
+    int w = StringWidth(s);
+    DrawString(r.x + (r.w - w) / 2, r.y + (r.h - 36) / 2, s);
 }
 
 /* format HH:MM respecting the use_24h setting; storage is always 24h internally */
@@ -120,55 +146,101 @@ static void format_hm(char *buf, size_t sz, int hour, int min) {
 
 /* ---- tab bar ---- */
 static void draw_tab_bar() {
-    int w = ScreenWidth();
-    int h = ScreenHeight();
-    int seg = w / TAB_COUNT;
-    int y0 = h - tab_bar_h;
+    int seg = screen_w / TAB_COUNT;
+    int y0 = screen_h - tab_bar_h;
 
-    FillArea(0, y0, w, tab_bar_h, WHITE);
-    DrawLine(0, y0, w, y0, BLACK);
+    FillArea(0, y0, screen_w, tab_bar_h, WHITE);
+    DrawLine(0, y0, screen_w, y0, BLACK);
+
+    int text_y = y0 + (tab_bar_h - 36) / 2;
 
     for (int i = 0; i < TAB_COUNT; i++) {
         int x0 = i * seg;
-        if (i == current_tab) {
-            FillArea(x0, y0, seg, tab_bar_h, BLACK);
-            SetFont(small_font, WHITE);
-        } else {
-            SetFont(small_font, BLACK);
-        }
+        int selected = (i == current_tab);
+        SetFont(selected ? font_tab_sel : font_tab, BLACK);
         int tw = StringWidth(tab_names[i]);
         int tx = x0 + (seg - tw) / 2;
         if (tx < x0 + 2) tx = x0 + 2;
-        DrawString(tx, y0 + (tab_bar_h - 20) / 2, tab_names[i]);
+        DrawString(tx, text_y, tab_names[i]);
+        if (selected) {
+            int underline_y = text_y + 40;
+            DrawLine(tx, underline_y, tx + tw, underline_y, BLACK);
+            DrawLine(tx, underline_y + 1, tx + tw, underline_y + 1, BLACK);
+        }
     }
 }
 
-/* ---- alarm tab ---- */
+/* ---- alarm tab (list of alarms, Samsung-Clock style) ---- */
 static void draw_alarm() {
-    char buf[32];
-    format_hm(buf, sizeof(buf), alarm_hour, alarm_min);
-    center_text(big_font, BLACK, 60, buf);
+    int margin = screen_w / 24;
+    int row_h = screen_h / 11;
+    int y = screen_h / 40;
 
-    int w = ScreenWidth();
-    int by = 200;
-    int bw = w - 80, bh = 60;
+    SetFont(font_lg, BLACK);
+    DrawString(margin, y, "Alarms");
 
-    alarm_toggle_rect = (irect){40, by, bw, bh};
-    FillArea(alarm_toggle_rect.x, alarm_toggle_rect.y, alarm_toggle_rect.w, alarm_toggle_rect.h, alarm_enabled ? BLACK : WHITE);
-    DrawRect(alarm_toggle_rect.x, alarm_toggle_rect.y, alarm_toggle_rect.w, alarm_toggle_rect.h, BLACK);
-    center_text(mid_font, alarm_enabled ? WHITE : BLACK, by + 15, alarm_enabled ? "On" : "Off");
+    int add_w = screen_w - margin * 2;
+    alarm_add_rect = (irect){margin, y + row_h, add_w, row_h - 10};
+    DrawRect(alarm_add_rect.x, alarm_add_rect.y, alarm_add_rect.w, alarm_add_rect.h, BLACK);
+    center_text(font_md, BLACK, alarm_add_rect.y + (alarm_add_rect.h - 36) / 2, "+ Add Alarm");
 
-    alarm_edit_rect = (irect){40, by + bh + 30, bw, bh};
-    DrawRect(alarm_edit_rect.x, alarm_edit_rect.y, alarm_edit_rect.w, alarm_edit_rect.h, BLACK);
-    center_text(mid_font, BLACK, alarm_edit_rect.y + 15, "Set Time");
+    y += row_h * 2 + 10;
+
+    if (alarm_count == 0) {
+        SetFont(font_md, BLACK);
+        DrawString(margin, y, "No alarms set");
+    }
+
+    for (int i = 0; i < alarm_count; i++) {
+        int ry = y + i * row_h;
+        char hm[32];
+        format_hm(hm, sizeof(hm), alarms[i].hour, alarms[i].min);
+
+        DrawLine(margin, ry, screen_w - margin, ry, BLACK);
+
+        /* tap the time itself to edit */
+        alarm_row_edit[i] = (irect){margin, ry + 4, screen_w / 2, row_h - 10};
+        SetFont(font_lg, BLACK);
+        DrawString(margin, ry + (row_h - 50) / 2, hm);
+
+        /* toggle on/off */
+        int toggle_w = screen_w / 5;
+        int toggle_x = screen_w - margin - toggle_w * 2 - 20;
+        alarm_row_toggle[i] = (irect){toggle_x, ry + 4, toggle_w, row_h - 10};
+        DrawRect(alarm_row_toggle[i].x, alarm_row_toggle[i].y, alarm_row_toggle[i].w, alarm_row_toggle[i].h, BLACK);
+        if (alarms[i].enabled) {
+            FillArea(alarm_row_toggle[i].x, alarm_row_toggle[i].y, alarm_row_toggle[i].w, alarm_row_toggle[i].h, BLACK);
+        }
+        center_text_in_rect(font_md, alarms[i].enabled ? WHITE : BLACK, alarm_row_toggle[i],
+                             alarms[i].enabled ? "On" : "Off");
+
+        /* delete */
+        int del_w = toggle_w;
+        int del_x = screen_w - margin - del_w;
+        alarm_row_delete[i] = (irect){del_x, ry + 4, del_w, row_h - 10};
+        DrawRect(alarm_row_delete[i].x, alarm_row_delete[i].y, alarm_row_delete[i].w, alarm_row_delete[i].h, BLACK);
+        SetFont(font_md, BLACK);
+        int xw = StringWidth("X");
+        DrawString(del_x + (del_w - xw) / 2, alarm_row_delete[i].y + (alarm_row_delete[i].h - 36) / 2, "X");
+    }
 }
 
 static void alarm_time_entered(char *text) {
     int h, m;
     if (sscanf(text, "%d:%d", &h, &m) == 2 && h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-        alarm_hour = h;
-        alarm_min = m;
-        alarm_fired_this_minute = 0;
+        if (editing_alarm_index >= 0 && editing_alarm_index < alarm_count) {
+            alarms[editing_alarm_index].hour = h;
+            alarms[editing_alarm_index].min = m;
+            alarms[editing_alarm_index].fired_this_minute = 0;
+            alarms[editing_alarm_index].fired_today = 0;
+        } else if (alarm_count < MAX_ALARMS) {
+            alarms[alarm_count].hour = h;
+            alarms[alarm_count].min = m;
+            alarms[alarm_count].enabled = 1;
+            alarms[alarm_count].fired_this_minute = 0;
+            alarms[alarm_count].fired_today = 0;
+            alarm_count++;
+        }
         save_config();
     }
     draw_alarm();
@@ -178,58 +250,59 @@ static void alarm_time_entered(char *text) {
 
 static void flash_alert() {
     for (int i = 0; i < 4; i++) {
-        FillArea(0, 0, ScreenWidth(), ScreenHeight(), BLACK);
+        FillArea(0, 0, screen_w, screen_h, BLACK);
         FullUpdate();
-        FillArea(0, 0, ScreenWidth(), ScreenHeight(), WHITE);
+        FillArea(0, 0, screen_w, screen_h, WHITE);
         FullUpdate();
     }
 }
 
-/* reset the "fired today" flag when the day changes */
-static void reset_daily_flag_if_needed(struct tm *t) {
+/* reset each alarm's "fired today" flag when the day changes */
+static void reset_daily_flags_if_needed(struct tm *t) {
     if (alarm_last_check_yday != t->tm_yday) {
         alarm_last_check_yday = t->tm_yday;
-        alarm_fired_today = 0;
+        for (int i = 0; i < alarm_count; i++) alarms[i].fired_today = 0;
     }
 }
 
-static void check_alarm(struct tm *t) {
-    if (!alarm_enabled) return;
-    reset_daily_flag_if_needed(t);
-    if (t->tm_hour == alarm_hour && t->tm_min == alarm_min) {
-        if (!alarm_fired_this_minute) {
-            alarm_fired_this_minute = 1;
-            alarm_fired_today = 1;
-            /* visual alert: no guaranteed speaker, so flash the screen */
-            flash_alert();
-            char buf[32];
-            format_hm(buf, sizeof(buf), alarm_hour, alarm_min);
-            Message(ICON_INFORMATION, "Alarm", buf, 0);
+static void check_alarms(struct tm *t) {
+    reset_daily_flags_if_needed(t);
+    for (int i = 0; i < alarm_count; i++) {
+        if (!alarms[i].enabled) continue;
+        if (t->tm_hour == alarms[i].hour && t->tm_min == alarms[i].min) {
+            if (!alarms[i].fired_this_minute) {
+                alarms[i].fired_this_minute = 1;
+                alarms[i].fired_today = 1;
+                flash_alert();
+                char buf[32];
+                format_hm(buf, sizeof(buf), alarms[i].hour, alarms[i].min);
+                Message(ICON_INFORMATION, "Alarm", buf, 0);
+            }
+        } else {
+            alarms[i].fired_this_minute = 0;
         }
-    } else {
-        alarm_fired_this_minute = 0;
     }
 }
 
-/* called when the app opens/resumes: if the alarm time already passed
-   today and we never caught it live (app was closed or device asleep
-   at that exact minute), tell the user instead of silently skipping it */
-static void check_missed_alarm() {
-    if (!alarm_enabled) return;
+/* called when the app opens/resumes: catch any alarm whose time already
+   passed today without having fired live (app closed / device asleep) */
+static void check_missed_alarms() {
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
-    reset_daily_flag_if_needed(t);
-    if (alarm_fired_today) return;
-
+    reset_daily_flags_if_needed(t);
     int now_minutes = t->tm_hour * 60 + t->tm_min;
-    int alarm_minutes = alarm_hour * 60 + alarm_min;
-    if (now_minutes > alarm_minutes) {
-        alarm_fired_today = 1;
-        char hm[32];
-        format_hm(hm, sizeof(hm), alarm_hour, alarm_min);
-        char buf[48];
-        snprintf(buf, sizeof(buf), "Missed at %s", hm);
-        Message(ICON_WARNING, "Alarm", buf, 0);
+
+    for (int i = 0; i < alarm_count; i++) {
+        if (!alarms[i].enabled || alarms[i].fired_today) continue;
+        int alarm_minutes = alarms[i].hour * 60 + alarms[i].min;
+        if (now_minutes > alarm_minutes) {
+            alarms[i].fired_today = 1;
+            char hm[32];
+            format_hm(hm, sizeof(hm), alarms[i].hour, alarms[i].min);
+            char buf[48];
+            snprintf(buf, sizeof(buf), "Missed at %s", hm);
+            Message(ICON_WARNING, "Alarm", buf, 0);
+        }
     }
 }
 
@@ -239,17 +312,21 @@ static void draw_world() {
     struct tm *lt = localtime(&now);
     int local_off_min = lt->tm_gmtoff / 60;
 
-    int y = 20;
-    SetFont(small_font, BLACK);
+    int margin = screen_w / 24;
+    int row_h = screen_h / 14;
+    int y = screen_h / 40;
+
+    SetFont(font_lg, BLACK);
     char local_hm[32];
     format_hm(local_hm, sizeof(local_hm), lt->tm_hour, lt->tm_min);
     char hdr[48];
     snprintf(hdr, sizeof(hdr), "Local: %s", local_hm);
-    DrawString(20, y, hdr);
-    y += 40;
-    DrawLine(0, y, ScreenWidth(), y, BLACK);
-    y += 20;
+    DrawString(margin, y, hdr);
+    y += row_h;
+    DrawLine(0, y, screen_w, y, BLACK);
+    y += row_h / 2;
 
+    SetFont(font_md, BLACK);
     for (int i = 0; i < world_count; i++) {
         time_t utc = now + local_off_min * 60; /* back to UTC */
         time_t city_time = utc + world[i].offset_hours * 3600;
@@ -258,18 +335,18 @@ static void draw_world() {
         format_hm(city_hm, sizeof(city_hm), ct->tm_hour, ct->tm_min);
         char line[64];
         snprintf(line, sizeof(line), "%-16s %s (UTC%+d)", world[i].name, city_hm, world[i].offset_hours);
-        DrawString(20, y, line);
-        y += 36;
+        DrawString(margin, y, line);
+        y += row_h;
     }
 
-    int bw = (ScreenWidth() - 60) / 2;
-    int by = content_h() - 80;
-    world_add_rect = (irect){20, by, bw, 60};
-    world_del_rect = (irect){40 + bw, by, bw, 60};
+    int bw = (screen_w - margin * 3) / 2;
+    int by = content_h() - row_h * 2;
+    world_add_rect = (irect){margin, by, bw, row_h};
+    world_del_rect = (irect){margin * 2 + bw, by, bw, row_h};
     DrawRect(world_add_rect.x, world_add_rect.y, world_add_rect.w, world_add_rect.h, BLACK);
-    center_text(mid_font, BLACK, by + 15, "+ Add");
+    center_text(font_md, BLACK, by + (row_h - 36) / 2, "+ Add");
     DrawRect(world_del_rect.x, world_del_rect.y, world_del_rect.w, world_del_rect.h, BLACK);
-    center_text(mid_font, BLACK, by + 15, "Remove Last");
+    center_text(font_md, BLACK, by + (row_h - 36) / 2, "Remove Last");
 }
 
 static void world_entered(char *text) {
@@ -291,17 +368,18 @@ static void draw_stopwatch() {
     if (sw_running) total += (long)(time(NULL) - sw_started_at);
     char buf[32];
     snprintf(buf, sizeof(buf), "%02ld:%02ld:%02ld", total / 3600, (total / 60) % 60, total % 60);
-    center_text(big_font, BLACK, 100, buf);
+    center_text(font_xl, BLACK, content_h() / 3, buf);
 
-    int w = ScreenWidth();
-    int bw = (w - 60) / 2;
-    int by = 280;
-    sw_startpause_rect = (irect){20, by, bw, 70};
-    sw_reset_rect = (irect){40 + bw, by, bw, 70};
+    int margin = screen_w / 24;
+    int bw = (screen_w - margin * 3) / 2;
+    int by = content_h() / 2 + screen_h / 10;
+    int bh = screen_h / 11;
+    sw_startpause_rect = (irect){margin, by, bw, bh};
+    sw_reset_rect = (irect){margin * 2 + bw, by, bw, bh};
     DrawRect(sw_startpause_rect.x, sw_startpause_rect.y, sw_startpause_rect.w, sw_startpause_rect.h, BLACK);
-    center_text(mid_font, BLACK, by + 20, sw_running ? "Pause" : "Start");
+    center_text(font_lg, BLACK, by + (bh - 50) / 2, sw_running ? "Pause" : "Start");
     DrawRect(sw_reset_rect.x, sw_reset_rect.y, sw_reset_rect.w, sw_reset_rect.h, BLACK);
-    center_text(mid_font, BLACK, by + 20, "Reset");
+    center_text(font_lg, BLACK, by + (bh - 50) / 2, "Reset");
 }
 
 /* ---- timer tab ---- */
@@ -309,20 +387,21 @@ static void draw_timer() {
     long rem = timer_remaining;
     char buf[32];
     snprintf(buf, sizeof(buf), "%02ld:%02ld:%02ld", rem / 3600, (rem / 60) % 60, rem % 60);
-    center_text(big_font, BLACK, 100, buf);
+    center_text(font_xl, BLACK, content_h() / 3, buf);
 
-    int w = ScreenWidth();
-    int bw = (w - 80) / 3;
-    int by = 280;
-    timer_set_rect = (irect){20, by, bw, 70};
-    timer_startpause_rect = (irect){40 + bw, by, bw, 70};
-    timer_reset_rect = (irect){60 + bw * 2, by, bw, 70};
+    int margin = screen_w / 24;
+    int bw = (screen_w - margin * 4) / 3;
+    int by = content_h() / 2 + screen_h / 10;
+    int bh = screen_h / 11;
+    timer_set_rect = (irect){margin, by, bw, bh};
+    timer_startpause_rect = (irect){margin * 2 + bw, by, bw, bh};
+    timer_reset_rect = (irect){margin * 3 + bw * 2, by, bw, bh};
     DrawRect(timer_set_rect.x, timer_set_rect.y, timer_set_rect.w, timer_set_rect.h, BLACK);
-    center_text(small_font, BLACK, by + 25, "Set");
+    center_text(font_md, BLACK, by + (bh - 36) / 2, "Set");
     DrawRect(timer_startpause_rect.x, timer_startpause_rect.y, timer_startpause_rect.w, timer_startpause_rect.h, BLACK);
-    center_text(small_font, BLACK, by + 25, timer_running ? "Pause" : "Start");
+    center_text(font_md, BLACK, by + (bh - 36) / 2, timer_running ? "Pause" : "Start");
     DrawRect(timer_reset_rect.x, timer_reset_rect.y, timer_reset_rect.w, timer_reset_rect.h, BLACK);
-    center_text(small_font, BLACK, by + 25, "Reset");
+    center_text(font_md, BLACK, by + (bh - 36) / 2, "Reset");
 }
 
 static void timer_minutes_entered(char *text) {
@@ -339,14 +418,19 @@ static void timer_minutes_entered(char *text) {
 
 static void timer_fire() {
     timer_running = 0;
-    for (int i = 0; i < 4; i++) {
-        FillArea(0, 0, ScreenWidth(), ScreenHeight(), BLACK);
-        FullUpdate();
-        FillArea(0, 0, ScreenWidth(), ScreenHeight(), WHITE);
-        FullUpdate();
-    }
+    flash_alert();
     Message(ICON_INFORMATION, "Timer", "Time's up", 0);
 }
+
+/* Fixed English names - strftime's %A/%B depend on the device's locale,
+   which may not be English even though our own UI text is. */
+static const char *weekday_names[7] = {
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
+};
+static const char *month_names[12] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+};
 
 /* ---- night stand tab ---- */
 static void draw_nightstand() {
@@ -354,18 +438,17 @@ static void draw_nightstand() {
     struct tm *t = localtime(&now);
     char timebuf[32], datebuf[64];
     format_hm(timebuf, sizeof(timebuf), t->tm_hour, t->tm_min);
-    strftime(datebuf, sizeof(datebuf), "%A, %d %B %Y", t);
+    snprintf(datebuf, sizeof(datebuf), "%s, %d %s %d",
+             weekday_names[t->tm_wday], t->tm_mday, month_names[t->tm_mon], t->tm_year + 1900);
 
     int h = content_h();
-    center_text(big_font, BLACK, h / 2 - 60, timebuf);
-    center_text(small_font, BLACK, h / 2 + 40, datebuf);
+    center_text(font_xl, BLACK, h / 2 - 100, timebuf);
+    center_text(font_md, BLACK, h / 2 + 60, datebuf);
 }
 
 /* ---- master redraw ---- */
 static void redraw(int full) {
-    int w = ScreenWidth();
-    int h = ScreenHeight();
-    FillArea(0, 0, w, content_h(), WHITE);
+    FillArea(0, 0, screen_w, content_h(), WHITE);
 
     switch (current_tab) {
         case TAB_ALARM: draw_alarm(); break;
@@ -380,7 +463,7 @@ static void redraw(int full) {
         FullUpdate();
         updates_since_full = 0;
     } else {
-        PartialUpdate(0, 0, w, h);
+        PartialUpdate(0, 0, screen_w, screen_h);
         updates_since_full++;
     }
 }
@@ -390,12 +473,11 @@ static int second_counter = 0;
 
 static void tick() {
     second_counter++;
-    struct tm *t;
     time_t now = time(NULL);
-    t = localtime(&now);
+    struct tm *t = localtime(&now);
 
     if (t->tm_sec == 0 || second_counter == 1) {
-        check_alarm(t);
+        check_alarms(t);
     }
 
     if (timer_running) {
@@ -423,9 +505,8 @@ static int point_in(irect r, int x, int y) {
 }
 
 static void handle_tap(int x, int y) {
-    int h = ScreenHeight();
-    if (y >= h - tab_bar_h) {
-        int seg = ScreenWidth() / TAB_COUNT;
+    if (y >= screen_h - tab_bar_h) {
+        int seg = screen_w / TAB_COUNT;
         int tab = x / seg;
         if (tab >= 0 && tab < TAB_COUNT && tab != current_tab) {
             current_tab = tab;
@@ -437,14 +518,36 @@ static void handle_tap(int x, int y) {
     char buf[32];
     switch (current_tab) {
         case TAB_ALARM:
-            if (point_in(alarm_toggle_rect, x, y)) {
-                alarm_enabled = !alarm_enabled;
-                alarm_fired_this_minute = 0;
-                save_config();
-                redraw(0);
-            } else if (point_in(alarm_edit_rect, x, y)) {
-                snprintf(buf, sizeof(buf), "%02d:%02d", alarm_hour, alarm_min);
-                OpenKeyboard("Alarm time (HH:MM)", buf, sizeof(buf), KBD_NORMAL, alarm_time_entered);
+            if (point_in(alarm_add_rect, x, y)) {
+                editing_alarm_index = -1;
+                buf[0] = 0;
+                OpenKeyboard("New alarm time (HH:MM)", buf, sizeof(buf), KBD_NORMAL, alarm_time_entered);
+                return;
+            }
+            for (int i = 0; i < alarm_count; i++) {
+                if (point_in(alarm_row_toggle[i], x, y)) {
+                    alarms[i].enabled = !alarms[i].enabled;
+                    alarms[i].fired_this_minute = 0;
+                    save_config();
+                    redraw(0);
+                    return;
+                }
+                if (point_in(alarm_row_delete[i], x, y)) {
+                    for (int j = i; j < alarm_count - 1; j++) alarms[j] = alarms[j + 1];
+                    alarm_count--;
+                    save_config();
+                    redraw(1);
+                    return;
+                }
+                if (point_in(alarm_row_edit[i], x, y)) {
+                    editing_alarm_index = i;
+                    format_hm(buf, sizeof(buf), alarms[i].hour, alarms[i].min);
+                    /* editing always shown/parsed as 24h HH:MM regardless of
+                       the 12h display setting, to keep parsing simple */
+                    snprintf(buf, sizeof(buf), "%02d:%02d", alarms[i].hour, alarms[i].min);
+                    OpenKeyboard("Alarm time (HH:MM)", buf, sizeof(buf), KBD_NORMAL, alarm_time_entered);
+                    return;
+                }
             }
             break;
         case TAB_WORLD:
@@ -531,30 +634,41 @@ static void open_settings_menu() {
     settings_items[3] = (imenu){ITEM_ACTIVE, 3, settings_refresh_text, NULL};
     settings_items[4] = (imenu){0, 0, NULL, NULL};
 
-    OpenMenu(settings_items, 0, 0, 0, settings_menu_handler);
+    /* -1,-1 centers the menu; 0,0 (the previous value) anchored it to the
+       top-left corner of the screen, which made it easy to miss entirely */
+    OpenMenu(settings_items, 0, -1, -1, settings_menu_handler);
 }
 
 /* ---- main event handler ---- */
 static int main_handler(int type, int par1, int par2) {
     switch (type) {
         case EVT_INIT:
+            screen_w = ScreenWidth();
+            screen_h = ScreenHeight();
+            tab_bar_h = screen_h / 9;
+
             /* Literal font names, not the DEFAULTFONT/iv_get_default_font()
                macros: that function may not exist on older firmware, and an
                unresolved symbol means the whole binary fails to launch
                silently (no error dialog at all). These plain family names
-               have been valid since the earliest SDK versions. */
-            big_font = OpenFont("LiberationSans-Bold", 64, 1);
-            mid_font = OpenFont("LiberationSans", 28, 1);
-            small_font = OpenFont("LiberationSans", 22, 1);
+               have been valid since the earliest SDK versions. Sizes are
+               proportional to the real screen width/height, not fixed
+               pixel constants assumed for a much smaller screen. */
+            font_xl = OpenFont("LiberationSans-Bold", screen_w / 7, 1);
+            font_lg = OpenFont("LiberationSans-Bold", screen_w / 16, 1);
+            font_md = OpenFont("LiberationSans", screen_w / 22, 1);
+            font_tab = OpenFont("LiberationSans", screen_w / 30, 1);
+            font_tab_sel = OpenFont("LiberationSans-Bold", screen_w / 30, 1);
+
             load_config();
             timer_remaining = timer_total;
             redraw(1);
-            check_missed_alarm();
+            check_missed_alarms();
             SetHardTimer("clock_tick", tick, 1000);
             break;
         case EVT_SHOW:
             redraw(1);
-            check_missed_alarm();
+            check_missed_alarms();
             break;
         case EVT_POINTERUP:
             handle_tap(par1, par2);
