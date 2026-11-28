@@ -121,6 +121,7 @@ static void fetch_weather() {
         if (json) {
             memcpy(json, data, size);
             json[size] = 0;
+            logmsg("fetch_weather: raw response: %s", json);
 
             double temp;
             double code;
