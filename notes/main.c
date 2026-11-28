@@ -47,6 +47,11 @@ static ifont *font_title;   /* header, "Notes" */
 static ifont *font_row;     /* list row titles */
 static ifont *font_small;   /* dates, buttons */
 
+/* System status bar (time/wifi/battery) at the top, like every other
+   PocketBook app shows - SetPanelType(PANEL_ENABLED) turns it on, and
+   our own content is drawn below it, offset by panel_h. */
+static int panel_h;
+
 #define ROWS_PER_PAGE 10
 static int page = 0;
 
@@ -181,27 +186,28 @@ static void truncate_to_width(ifont *f, const char *in, char *out, size_t out_sz
    buttons. */
 static void draw_list() {
     int margin = screen_w / 24;
-    int header_h = screen_h / 16;
+    int header_h = screen_h / 18;
     int row_h = screen_h / 13;
+    int top = panel_h; /* everything of ours sits below the system status bar */
 
-    FillArea(0, 0, screen_w, screen_h, WHITE);
+    FillArea(0, top, screen_w, screen_h - top, WHITE);
 
     SetFont(font_title, BLACK);
     const char *title = "NOTES";
     int tw = StringWidth(title);
-    DrawString((screen_w - tw) / 2, (header_h - font_title->height) / 2, title);
+    DrawString((screen_w - tw) / 2, top + (header_h - font_title->height) / 2, title);
 
     /* "+" accessory, top-right of the header - no box, matches the plain
        icon-only corners of the reference screens */
     int plus_w = screen_w / 10;
-    new_rect = (irect){screen_w - plus_w, 0, plus_w, header_h};
+    new_rect = (irect){screen_w - plus_w, top, plus_w, header_h};
     SetFont(font_title, BLACK);
     int pw = StringWidth("+");
-    DrawString(new_rect.x + (new_rect.w - pw) / 2, (header_h - font_title->height) / 2, "+");
+    DrawString(new_rect.x + (new_rect.w - pw) / 2, top + (header_h - font_title->height) / 2, "+");
 
-    DrawLine(0, header_h, screen_w, header_h, BLACK);
+    DrawLine(0, top + header_h, screen_w, top + header_h, BLACK);
 
-    int list_top = header_h;
+    int list_top = top + header_h;
 
     int total_pages = (notes_count + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE;
     if (total_pages == 0) total_pages = 1;
@@ -381,7 +387,7 @@ static int main_handler(int type, int par1, int par2) {
             screen_h = ScreenHeight();
             logmsg("EVT_INIT: screen_w=%d screen_h=%d", screen_w, screen_h);
 
-            font_title = OpenFont("LiberationSans-Bold", screen_w / 14, 1);
+            font_title = OpenFont("LiberationSans-Bold", screen_w / 20, 1);
             font_row = OpenFont("LiberationSans", screen_w / 22, 1);
             font_small = OpenFont("LiberationSans", screen_w / 28, 1);
             /* Log what actually got loaded - if "LiberationSans" isn't an
@@ -405,6 +411,10 @@ static int main_handler(int type, int par1, int par2) {
                 }
             }
             logmsg("EVT_INIT: fonts loaded");
+
+            SetPanelType(PANEL_ENABLED);
+            panel_h = PanelHeight();
+            logmsg("EVT_INIT: panel enabled, panel_h=%d", panel_h);
 
             mkdir(NOTES_DIR, 0777);
             load_notes_list();
