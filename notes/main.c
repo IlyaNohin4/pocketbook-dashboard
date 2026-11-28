@@ -149,12 +149,6 @@ static void save_note_content(const char *path, const char *content) {
     fclose(f);
 }
 
-static void center_text_in_rect(ifont *f, int color, irect r, const char *s) {
-    SetFont(f, color);
-    int w = StringWidth(s);
-    DrawString(r.x + (r.w - w) / 2, r.y + (r.h - 36) / 2, s);
-}
-
 /* truncate a string to fit within max_w pixels in the given font, appending
    "..." if it had to cut anything */
 static void truncate_to_width(ifont *f, const char *in, char *out, size_t out_sz, int max_w) {
@@ -177,24 +171,37 @@ static void truncate_to_width(ifont *f, const char *in, char *out, size_t out_sz
     }
 }
 
-/* ---- drawing ---- */
+/* ---- drawing ----
+   Styled after the device's own apps (Calendar & Clock, Settings): plain
+   centered caps title in a thin header bar, a full-width hairline under
+   it, borderless list rows separated by hairlines instead of boxed
+   buttons, a small "..." accessory on the right of each row (opens a
+   native OpenMenu, like Settings rows do) instead of a drawn "X", and a
+   bottom nav bar in the "< TODAY >" pattern instead of boxed Prev/Next
+   buttons. */
 static void draw_list() {
     int margin = screen_w / 24;
-    int header_h = screen_h / 12;
+    int header_h = screen_h / 16;
     int row_h = screen_h / 13;
 
     FillArea(0, 0, screen_w, screen_h, WHITE);
 
     SetFont(font_title, BLACK);
-    DrawString(margin, (header_h - 50) / 2, "Notes");
+    const char *title = "NOTES";
+    int tw = StringWidth(title);
+    DrawString((screen_w - tw) / 2, (header_h - 44) / 2, title);
 
-    int new_w = screen_w / 4;
-    new_rect = (irect){screen_w - margin - new_w, (header_h - row_h + 10) / 2 + 10, new_w, row_h - 10};
-    DrawRect(new_rect.x, new_rect.y, new_rect.w, new_rect.h, BLACK);
-    center_text_in_rect(font_small, BLACK, new_rect, "+ New");
+    /* "+" accessory, top-right of the header - no box, matches the plain
+       icon-only corners of the reference screens */
+    int plus_w = screen_w / 10;
+    new_rect = (irect){screen_w - plus_w, 0, plus_w, header_h};
+    SetFont(font_title, BLACK);
+    int pw = StringWidth("+");
+    DrawString(new_rect.x + (new_rect.w - pw) / 2, (header_h - 44) / 2, "+");
 
-    int list_top = header_h + 10;
-    DrawLine(0, list_top, screen_w, list_top, BLACK);
+    DrawLine(0, header_h, screen_w, header_h, BLACK);
+
+    int list_top = header_h;
 
     int total_pages = (notes_count + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE;
     if (total_pages == 0) total_pages = 1;
@@ -208,51 +215,54 @@ static void draw_list() {
 
     if (notes_count == 0) {
         SetFont(font_row, BLACK);
-        DrawString(margin, list_top + row_h, "No notes yet - tap + New to add one");
+        DrawString(margin, list_top + row_h / 2, "No notes yet - tap + to add one");
     }
 
-    int del_w = screen_w / 10;
+    int accessory_w = screen_w / 10;
 
     for (int i = 0; i < shown; i++) {
         int idx = start + i;
         int ry = list_top + i * row_h;
 
-        row_rect[i] = (irect){0, ry, screen_w - del_w - margin, row_h};
-        delete_rect[i] = (irect){screen_w - margin - del_w, ry + 8, del_w, row_h - 16};
+        row_rect[i] = (irect){0, ry, screen_w - accessory_w, row_h};
+        delete_rect[i] = (irect){screen_w - accessory_w, ry, accessory_w, row_h};
 
         char line[300];
         truncate_to_width(font_row, notes[idx].title, line, sizeof(line), row_rect[i].w - margin * 2);
         SetFont(font_row, BLACK);
         DrawString(margin, ry + (row_h - 40) / 2, line);
 
-        DrawRect(delete_rect[i].x, delete_rect[i].y, delete_rect[i].w, delete_rect[i].h, BLACK);
-        SetFont(font_small, BLACK);
-        int xw = StringWidth("X");
+        SetFont(font_small, DGRAY);
+        int xw = StringWidth("...");
         DrawString(delete_rect[i].x + (delete_rect[i].w - xw) / 2,
-                   delete_rect[i].y + (delete_rect[i].h - 36) / 2, "X");
+                   ry + (row_h - 36) / 2, "...");
 
         DrawLine(0, ry + row_h, screen_w, ry + row_h, BLACK);
     }
 
-    if (total_pages > 1) {
-        int bw = screen_w / 5;
-        int by = screen_h - row_h - margin;
-        prev_rect = (irect){margin, by, bw, row_h};
-        next_rect = (irect){screen_w - margin - bw, by, bw, row_h};
-        DrawRect(prev_rect.x, prev_rect.y, prev_rect.w, prev_rect.h, BLACK);
-        center_text_in_rect(font_small, BLACK, prev_rect, "< Prev");
-        DrawRect(next_rect.x, next_rect.y, next_rect.w, next_rect.h, BLACK);
-        center_text_in_rect(font_small, BLACK, next_rect, "Next >");
+    /* bottom nav bar, "< Page X/Y >" in place of the reference's "< TODAY >" */
+    int by = screen_h - row_h;
+    DrawLine(0, by, screen_w, by, BLACK);
 
-        char pg[32];
-        snprintf(pg, sizeof(pg), "Page %d/%d", page + 1, total_pages);
-        SetFont(font_small, BLACK);
-        int pw = StringWidth(pg);
-        DrawString((screen_w - pw) / 2, by + (row_h - 36) / 2, pg);
-    } else {
-        prev_rect = (irect){0, 0, 0, 0};
-        next_rect = (irect){0, 0, 0, 0};
+    int arrow_w = screen_w / 8;
+    prev_rect = (irect){0, by, arrow_w, row_h};
+    next_rect = (irect){screen_w - arrow_w, by, arrow_w, row_h};
+
+    if (total_pages > 1) {
+        SetFont(font_row, BLACK);
+        DrawString(prev_rect.x + margin, by + (row_h - 40) / 2, "<");
+        DrawString(next_rect.x + next_rect.w - margin - StringWidth(">"), by + (row_h - 40) / 2, ">");
     }
+
+    char pg[32];
+    if (total_pages > 1) {
+        snprintf(pg, sizeof(pg), "PAGE %d/%d", page + 1, total_pages);
+    } else {
+        snprintf(pg, sizeof(pg), "%d NOTE%s", notes_count, notes_count == 1 ? "" : "S");
+    }
+    SetFont(font_small, BLACK);
+    int pgw = StringWidth(pg);
+    DrawString((screen_w - pgw) / 2, by + (row_h - 36) / 2, pg);
 
     smart_update();
 }
@@ -296,6 +306,32 @@ static void open_note_editor(int index) {
     OpenKeyboard(index == -1 ? "New note" : "Edit note", edit_buf, sizeof(edit_buf), KBD_NORMAL, note_saved);
 }
 
+/* ---- per-row "..." menu (Edit / Delete), native OpenMenu like the
+   device's own Settings rows use for their "..." accessory ---- */
+static int menu_target_index = -1;
+static imenu row_menu_items[4];
+
+static void row_menu_handler(int index) {
+    if (menu_target_index < 0 || menu_target_index >= notes_count) return;
+    if (index == 1) {
+        open_note_editor(menu_target_index);
+    } else if (index == 2) {
+        remove(notes[menu_target_index].path);
+        logmsg("row_menu_handler: deleted %s", notes[menu_target_index].path);
+        load_notes_list();
+        draw_list();
+    }
+}
+
+static void open_row_menu(int idx, int x, int y) {
+    menu_target_index = idx;
+    row_menu_items[0] = (imenu){ITEM_HEADER, 0, "Note", NULL};
+    row_menu_items[1] = (imenu){ITEM_ACTIVE, 1, "Edit", NULL};
+    row_menu_items[2] = (imenu){ITEM_ACTIVE, 2, "Delete", NULL};
+    row_menu_items[3] = (imenu){0, 0, NULL, NULL};
+    OpenMenu(row_menu_items, 0, x, y, row_menu_handler);
+}
+
 /* ---- touch handling ---- */
 static int point_in(irect r, int x, int y) {
     return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
@@ -325,10 +361,7 @@ static void handle_tap(int x, int y) {
 
     for (int i = 0; i < shown; i++) {
         if (point_in(delete_rect[i], x, y)) {
-            remove(notes[start + i].path);
-            logmsg("handle_tap: deleted %s", notes[start + i].path);
-            load_notes_list();
-            draw_list();
+            open_row_menu(start + i, x, y);
             return;
         }
         if (point_in(row_rect[i], x, y)) {
