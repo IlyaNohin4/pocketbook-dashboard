@@ -123,10 +123,17 @@ static void fetch_weather() {
             json[size] = 0;
             logmsg("fetch_weather: raw response: %s", json);
 
+            /* The response also has a "temperature" key (as a string, e.g.
+               "°C") inside "current_weather_units", before the real numeric
+               one inside "current_weather". Jump past the units block so we
+               only match the numbers. */
+            const char *cw = strstr(json, "\"current_weather\":");
+            if (!cw) cw = json;
+
             double temp;
             double code;
-            int ok_temp = extract_number(json, "\"temperature\"", &temp);
-            int ok_code = extract_number(json, "\"weathercode\"", &code);
+            int ok_temp = extract_number(cw, "\"temperature\"", &temp);
+            int ok_code = extract_number(cw, "\"weathercode\"", &code);
             if (ok_temp && ok_code) {
                 weather_temp = temp;
                 weather_code = (int)code;
