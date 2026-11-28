@@ -58,6 +58,28 @@ static irect prev_rect, next_rect;
 static int editing_index = -1; /* index into notes[], or -1 for "new note" */
 static char edit_buf[MAX_CONTENT];
 
+/* ---- screen update strategy ----
+   FullUpdate() does a full grayscale flashing refresh - correct but slow,
+   and calling it twice back-to-back (as the original version did: once
+   from the keyboard-close callback, once again from EVT_SHOW right after)
+   can cause the second one to be dropped by the e-ink controller, which
+   looked like "notes only save every other time". System apps use the
+   fast black/white update for routine redraws (DynamicUpdateBW) and only
+   do an occasional full refresh to clear ghosting - same pattern as the
+   clock app's full_refresh_every. */
+static int updates_since_full = 0;
+#define FULL_REFRESH_EVERY 8
+
+static void smart_update() {
+    if (updates_since_full >= FULL_REFRESH_EVERY) {
+        FullUpdate();
+        updates_since_full = 0;
+    } else {
+        DynamicUpdateBW(0, 0, screen_w, screen_h);
+        updates_since_full++;
+    }
+}
+
 /* ---- helpers ---- */
 static int note_cmp(const void *a, const void *b) {
     const note_entry_t *na = (const note_entry_t *)a;
@@ -232,7 +254,7 @@ static void draw_list() {
         next_rect = (irect){0, 0, 0, 0};
     }
 
-    FullUpdate();
+    smart_update();
 }
 
 /* ---- editing ---- */
@@ -261,6 +283,7 @@ static void note_saved(char *text) {
     editing_index = -1;
     load_notes_list();
     draw_list();
+    logmsg("note_saved: redraw done");
 }
 
 static void open_note_editor(int index) {
@@ -336,8 +359,14 @@ static int main_handler(int type, int par1, int par2) {
             logmsg("EVT_INIT: done");
             break;
         case EVT_SHOW:
-            load_notes_list();
-            draw_list();
+            /* EVT_INIT already draws the first frame, and every action that
+               changes the list (save/delete/page) redraws itself. Drawing
+               again here too caused a second full-screen update right after
+               the first on every launch and after every keyboard close -
+               two e-ink refreshes back to back, with the second sometimes
+               silently dropped by the controller (looked like notes only
+               saving "every other time"). Single source of truth instead. */
+            logmsg("EVT_SHOW: no-op (drawing is driven by the actions themselves)");
             break;
         case EVT_POINTERUP:
             handle_tap(par1, par2);
