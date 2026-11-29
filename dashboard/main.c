@@ -53,6 +53,8 @@ static time_t loc_fetched_at = 0;
 
 #define WEATHER_CACHE CONFIGPATH "/dashboard_weather.cache"
 #define KEEP_AWAKE 1 /* 1 = forbid sleep / auto power-off while the dashboard runs (more battery use) */
+#define START_REFRESH_SEC (3 * 60) /* on app start refresh weather if the cache is older than this */
+#define START_GEO_SEC (6 * 3600)
 #define RETRY_SEC (5 * 60) /* after a failed/attempted fetch, wait this long before trying again */
 #define WEATHER_REFRESH_SEC (55 * 60) /* ~hourly; 55 min so the :00 tick always sees it as stale */
 #define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
@@ -72,6 +74,7 @@ static double hourly_temp[HOURLY_MAX];
 static int hourly_code[HOURLY_MAX];
 static int hourly_day[HOURLY_MAX];
 static time_t loc_attempt_at = 0, weather_attempt_at = 0;
+static int weather_last_ok = 1; /* did the last weather attempt succeed? */
 static int net_by_us = 0; /* we brought Wi-Fi up, so we shut it down again */
 
 /* ---- screen / fonts / icons ---- */
@@ -324,6 +327,7 @@ static void locate() {
 /* ---- network fetch (blocking; QuickDownload has a 15 s timeout) ---- */
 static void fetch_weather() {
     logmsg("fetch_weather: start");
+    weather_last_ok = 0;
     ensure_network();
 
     char url[400];
@@ -389,6 +393,7 @@ static void fetch_weather() {
                            today_max, today_min, tomorrow_max, tomorrow_min);
                 }
             }
+            weather_last_ok = 1;
             save_weather_cache();
         } else {
             logmsg("fetch_weather: failed to parse current conditions");
@@ -531,7 +536,8 @@ static void draw_dashboard(int full) {
     char upd[96];
     if (weather_fetched_at > 0) {
         struct tm ft = *localtime(&weather_fetched_at);
-        snprintf(upd, sizeof(upd), "%s  Updated %02d:%02d", loc_city, ft.tm_hour, ft.tm_min);
+        snprintf(upd, sizeof(upd), "%s  Updated %02d:%02d%s", loc_city, ft.tm_hour, ft.tm_min,
+                 weather_last_ok ? "" : " (no connection)");
     } else {
         snprintf(upd, sizeof(upd), "%s  Connecting...", loc_city);
     }
@@ -635,17 +641,17 @@ static void schedule_next_tick() {
 
 /* location (daily) + weather (~hourly); blocking, so call after drawing.
    Failed attempts are retried only every RETRY_SEC, not every minute. */
-static int refresh_data() {
+static int refresh_data(int at_start) {
     int did = 0;
     time_t now = time(NULL);
-    if ((loc_fetched_at == 0 || now - loc_fetched_at >= GEO_REFRESH_SEC) &&
+    if ((loc_fetched_at == 0 || now - loc_fetched_at >= (at_start ? START_GEO_SEC : GEO_REFRESH_SEC)) &&
         (loc_attempt_at == 0 || now - loc_attempt_at >= RETRY_SEC || now < loc_attempt_at)) {
         loc_attempt_at = now;
         locate();
         did = 1;
     }
     now = time(NULL);
-    if ((weather_fetched_at == 0 || now - weather_fetched_at >= WEATHER_REFRESH_SEC) &&
+    if ((weather_fetched_at == 0 || now - weather_fetched_at >= (at_start ? START_REFRESH_SEC : WEATHER_REFRESH_SEC)) &&
         (weather_attempt_at == 0 || now - weather_attempt_at >= RETRY_SEC || now < weather_attempt_at)) {
         weather_attempt_at = now;
         fetch_weather();
@@ -669,7 +675,7 @@ static void tick() {
     draw_dashboard(new_slot);
 
     /* refresh weather AFTER drawing so the clock never waits for the network */
-    if (refresh_data()) draw_dashboard(0);
+    if (refresh_data(0)) draw_dashboard(0);
 
     schedule_next_tick();
 }
@@ -695,14 +701,14 @@ static int main_handler(int type, int par1, int par2) {
             load_weather_cache();
             draw_dashboard(1); /* time + cached weather immediately */
 
-            if (refresh_data()) draw_dashboard(0);
+            if (refresh_data(1)) draw_dashboard(0); /* app start: refresh even if the cache is < 55 min old */
 
             schedule_next_tick();
             logmsg("EVT_INIT: done");
             break;
         case EVT_SHOW:
             draw_dashboard(1); /* returning to the app / waking up: clean full refresh */
-            if (refresh_data()) draw_dashboard(0);
+            if (refresh_data(0)) draw_dashboard(0);
             schedule_next_tick(); /* the timer may not have survived sleep; re-arm (no duplicates) */
             break;
         case EVT_KEYPRESS:
