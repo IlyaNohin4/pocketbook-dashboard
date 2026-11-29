@@ -52,7 +52,7 @@ static char loc_city[48] = DEFAULT_CITY;
 static time_t loc_fetched_at = 0;
 
 #define WEATHER_CACHE CONFIGPATH "/dashboard_weather.cache"
-#define WEATHER_REFRESH_SEC (30 * 60)
+#define WEATHER_REFRESH_SEC (55 * 60) /* ~hourly; 55 min so the :00 tick always sees it as stale */
 #define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
 #define HOURLY_MAX 48
 #define HOURS_SHOWN 6
