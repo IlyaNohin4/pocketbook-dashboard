@@ -43,7 +43,7 @@ static void trim_log() {
 #define GEO_REFRESH_SEC (24 * 3600) /* re-detect the location once a day */
 #define WEATHER_URL_FMT \
     "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f" \
-    "&current_weather=true&hourly=temperature_2m,weathercode" \
+    "&current_weather=true&hourly=temperature_2m,weathercode,is_day" \
     "&daily=temperature_2m_max,temperature_2m_min,weathercode" \
     "&timezone=auto&forecast_days=2"
 
@@ -52,6 +52,7 @@ static char loc_city[48] = DEFAULT_CITY;
 static time_t loc_fetched_at = 0;
 
 #define WEATHER_CACHE CONFIGPATH "/dashboard_weather.cache"
+#define RETRY_SEC (5 * 60) /* after a failed/attempted fetch, wait this long before trying again */
 #define WEATHER_REFRESH_SEC (55 * 60) /* ~hourly; 55 min so the :00 tick always sees it as stale */
 #define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
 #define HOURLY_MAX 48
@@ -63,10 +64,14 @@ static int weather_code = -1; /* -1 = no data yet */
 static time_t weather_fetched_at = 0;
 static double today_max, today_min, tomorrow_max, tomorrow_min;
 static int have_daily = 0;
-static int hourly_start_hour = 0;
+static time_t hourly_base = 0; /* local midnight of the day hourly[0] belongs to */
+static int weather_is_day = 1;
 static int hourly_count = 0;
 static double hourly_temp[HOURLY_MAX];
 static int hourly_code[HOURLY_MAX];
+static int hourly_day[HOURLY_MAX];
+static time_t loc_attempt_at = 0, weather_attempt_at = 0;
+static int net_by_us = 0; /* we brought Wi-Fi up, so we shut it down again */
 
 /* ---- screen / fonts / icons ---- */
 static int screen_w, screen_h, panel_h;
@@ -120,6 +125,11 @@ static int extract_array(const char *from, const char *key, double *out, int max
     return n;
 }
 
+/* round to nearest int without printing "-0" */
+static int rnd(double x) {
+    return (int)(x < 0 ? x - 0.5 : x + 0.5);
+}
+
 static const char *weather_code_text(int code) {
     if (code == 0) return "Clear sky";
     if (code >= 1 && code <= 3) return "Partly cloudy";
@@ -133,9 +143,10 @@ static const char *weather_code_text(int code) {
     return "Unknown";
 }
 
-/* WMO code -> icon index (night variants for clear / partly cloudy) */
-static int icon_for(int code, int hour) {
-    int night = (hour < 6 || hour >= 21);
+/* WMO code -> icon index (night variants for clear / partly cloudy);
+   is_day comes from Open-Meteo, so it follows the real sunrise/sunset */
+static int icon_for(int code, int is_day) {
+    int night = !is_day;
     if (code == 0) return night ? 3 : 0;
     if (code == 1 || code == 2) return night ? 2 : 1;
     if (code == 3) return 4;
@@ -169,8 +180,8 @@ static void save_weather_cache() {
     fprintf(f, "temp=%.1f\ncode=%d\nfetched_at=%ld\n", weather_temp, weather_code, (long)weather_fetched_at);
     fprintf(f, "today_max=%.1f\ntoday_min=%.1f\ntomorrow_max=%.1f\ntomorrow_min=%.1f\nhave_daily=%d\n",
             today_max, today_min, tomorrow_max, tomorrow_min, have_daily);
-    fprintf(f, "hourly_start_hour=%d\nhourly_count=%d\n", hourly_start_hour, hourly_count);
-    for (int i = 0; i < hourly_count; i++) fprintf(f, "h%d=%.1f,%d\n", i, hourly_temp[i], hourly_code[i]);
+    fprintf(f, "is_day=%d\nhourly_base=%ld\nhourly_count=%d\n", weather_is_day, (long)hourly_base, hourly_count);
+    for (int i = 0; i < hourly_count; i++) fprintf(f, "h%d=%.1f,%d,%d\n", i, hourly_temp[i], hourly_code[i], hourly_day[i]);
     fclose(f);
 }
 
@@ -180,7 +191,7 @@ static void load_weather_cache() {
     char line[96];
     while (fgets(line, sizeof(line), f)) {
         double d, d2;
-        long l, l2;
+        long l, l2, l3;
         int idx;
         if (sscanf(line, "temp=%lf", &d) == 1) weather_temp = d;
         else if (sscanf(line, "code=%ld", &l) == 1) weather_code = (int)l;
@@ -190,13 +201,15 @@ static void load_weather_cache() {
         else if (sscanf(line, "tomorrow_max=%lf", &d) == 1) tomorrow_max = d;
         else if (sscanf(line, "tomorrow_min=%lf", &d) == 1) tomorrow_min = d;
         else if (sscanf(line, "have_daily=%ld", &l) == 1) have_daily = (int)l;
-        else if (sscanf(line, "hourly_start_hour=%ld", &l) == 1) hourly_start_hour = (int)l;
+        else if (sscanf(line, "is_day=%ld", &l) == 1) weather_is_day = (int)l;
+        else if (sscanf(line, "hourly_base=%ld", &l) == 1) hourly_base = (time_t)l;
         else if (sscanf(line, "hourly_count=%ld", &l) == 1) hourly_count = (l > HOURLY_MAX) ? HOURLY_MAX : (int)l;
-        else if (sscanf(line, "h%d=%lf,%ld", &idx, &d2, &l2) == 3) {
-            if (idx >= 0 && idx < HOURLY_MAX) { hourly_temp[idx] = d2; hourly_code[idx] = (int)l2; }
+        else if (sscanf(line, "h%d=%lf,%ld,%ld", &idx, &d2, &l2, &l3) == 4) {
+            if (idx >= 0 && idx < HOURLY_MAX) { hourly_temp[idx] = d2; hourly_code[idx] = (int)l2; hourly_day[idx] = (int)l3; }
         }
     }
     fclose(f);
+    if (hourly_base == 0) weather_fetched_at = 0; /* old cache format: re-fetch */
     logmsg("load_weather_cache: temp=%.1f code=%d hourly_count=%d", weather_temp, weather_code, hourly_count);
 }
 
@@ -235,6 +248,7 @@ static void ensure_network() {
         logmsg("not connected, calling NetConnect");
         int rc = NetConnect(NULL);
         logmsg("NetConnect returned %d", rc);
+        if (rc == 0) net_by_us = 1;
     } else {
         logmsg("already connected to %s", ni->name);
     }
@@ -336,19 +350,29 @@ static void fetch_weather() {
         if (extract_number(cw, "\"temperature\"", &temp) && extract_number(cw, "\"weathercode\"", &code)) {
             weather_temp = temp;
             weather_code = (int)code;
+            double isd;
+            weather_is_day = extract_number(cw, "\"is_day\"", &isd) ? (int)isd : 1;
             weather_fetched_at = time(NULL);
             logmsg("fetch_weather: parsed current temp=%.1f code=%d", weather_temp, weather_code);
 
-            /* hourly: data starts at 00:00 local today (timezone=auto) */
-            const char *hr = strstr(json, "\"hourly\":");
+                        const char *hr = strstr(json, "\"hourly\":");
             if (hr) {
-                double t48[HOURLY_MAX], c48[HOURLY_MAX];
+                double t48[HOURLY_MAX], c48[HOURLY_MAX], d48[HOURLY_MAX];
                 int nt = extract_array(hr, "\"temperature_2m\"", t48, HOURLY_MAX);
                 int nc = extract_array(hr, "\"weathercode\"", c48, HOURLY_MAX);
+                int nd = extract_array(hr, "\"is_day\"", d48, HOURLY_MAX);
                 int n = nt < nc ? nt : nc;
-                for (int i = 0; i < n; i++) { hourly_temp[i] = t48[i]; hourly_code[i] = (int)c48[i]; }
+                for (int i = 0; i < n; i++) {
+                    hourly_temp[i] = t48[i];
+                    hourly_code[i] = (int)c48[i];
+                    hourly_day[i] = (i < nd) ? (int)d48[i] : 1;
+                }
                 hourly_count = n;
-                hourly_start_hour = 0;
+                /* data starts at 00:00 local of the day we fetched it (timezone=auto) */
+                struct tm mid = *localtime(&weather_fetched_at);
+                mid.tm_hour = mid.tm_min = mid.tm_sec = 0;
+                mid.tm_isdst = -1;
+                hourly_base = mktime(&mid);
                 logmsg("fetch_weather: parsed %d hourly entries", n);
             }
 
@@ -527,10 +551,10 @@ static void draw_dashboard(int full) {
         y = row_top + font_time->height;
     } else {
         int isz = 120;
-        int idx = icon_for(weather_code, t->tm_hour);
+        int idx = icon_for(weather_code, weather_is_day);
         draw_icon(icon_big[idx], M, row_top + (font_temp_big->height - isz) / 2 + 6, isz);
         char tbuf[16];
-        snprintf(tbuf, sizeof(tbuf), "%.0f", weather_temp);
+        snprintf(tbuf, sizeof(tbuf), "%d", rnd(weather_temp));
         SetFont(font_temp_big, BLACK);
         DrawString(M + isz + 10, row_top, tbuf);
         int ly = row_top + (font_time->height > font_temp_big->height ? font_time->height : font_temp_big->height) + 4;
@@ -538,13 +562,19 @@ static void draw_dashboard(int full) {
         DrawString(M + isz + 10, ly, weather_code_text(weather_code));
         y = ly + font_label->height + h / 60;
 
-        if (have_daily) {
+        /* the daily data was fetched on some day; after midnight "today" has moved on */
+        int day_off = (hourly_base > 0) ? (int)((now - hourly_base) / 86400) : 99;
+        if (have_daily && day_off <= 1) {
             char buf[48];
-            snprintf(buf, sizeof(buf), "Today  %.0f / %.0f", today_max, today_min);
+            double tmx = day_off == 0 ? today_max : tomorrow_max;
+            double tmn = day_off == 0 ? today_min : tomorrow_min;
+            snprintf(buf, sizeof(buf), "Today  %d / %d", rnd(tmx), rnd(tmn));
             SetFont(font_label, BLACK);
             DrawString(M, y, buf);
-            snprintf(buf, sizeof(buf), "Tomorrow  %.0f / %.0f", tomorrow_max, tomorrow_min);
-            right_text(font_label, BLACK, R, y, buf);
+            if (day_off == 0) {
+                snprintf(buf, sizeof(buf), "Tomorrow  %d / %d", rnd(tomorrow_max), rnd(tomorrow_min));
+                right_text(font_label, BLACK, R, y, buf);
+            }
             y += font_label->height + h / 80;
         }
     }
@@ -552,19 +582,19 @@ static void draw_dashboard(int full) {
     y += h / 80;
 
     /* hourly strip: next HOURS_SHOWN hours (icon, time, temp) */
-    if (weather_code != -1 && hourly_count > 0) {
+    if (weather_code != -1 && hourly_count > 0 && hourly_base > 0) {
         int col_w = (R - M) / HOURS_SHOWN;
         for (int i = 0; i < HOURS_SHOWN; i++) {
             int hr = (t->tm_hour + 1 + i) % 24;
-            int hi = t->tm_hour + 1 + i - hourly_start_hour;
-            if (hi < 0 || hi >= hourly_count) continue;
+            int hi = (int)((now - hourly_base) / 3600) + 1 + i; /* index of that hour in the forecast */
+            if (now < hourly_base || hi < 0 || hi >= hourly_count) continue;
             int ccx = M + col_w * i + col_w / 2;
-            draw_icon(icon_small[icon_for(hourly_code[hi], hr)], ccx - 24, y, 48);
+            draw_icon(icon_small[icon_for(hourly_code[hi], hourly_day[hi])], ccx - 24, y, 48);
             char hb[16];
             snprintf(hb, sizeof(hb), "%02d:00", hr);
             center_text(font_small, DGRAY, ccx, y + 52, hb);
             char tb[16];
-            snprintf(tb, sizeof(tb), "%.0f", hourly_temp[hi]);
+            snprintf(tb, sizeof(tb), "%d", rnd(hourly_temp[hi]));
             center_text(font_label, BLACK, ccx, y + 52 + font_small->height + 4, tb);
         }
         y += 52 + font_small->height + 4 + font_label->height + h / 80;
@@ -599,18 +629,28 @@ static void schedule_next_tick() {
     SetHardTimer("dashboard_tick", tick, ms);
 }
 
-/* location (daily) + weather (every 30 min); blocking, so call after drawing */
+/* location (daily) + weather (~hourly); blocking, so call after drawing.
+   Failed attempts are retried only every RETRY_SEC, not every minute. */
 static int refresh_data() {
     int did = 0;
     time_t now = time(NULL);
-    if (loc_fetched_at == 0 || now - loc_fetched_at >= GEO_REFRESH_SEC) {
+    if ((loc_fetched_at == 0 || now - loc_fetched_at >= GEO_REFRESH_SEC) &&
+        (loc_attempt_at == 0 || now - loc_attempt_at >= RETRY_SEC || now < loc_attempt_at)) {
+        loc_attempt_at = now;
         locate();
         did = 1;
     }
     now = time(NULL);
-    if (weather_fetched_at == 0 || now - weather_fetched_at >= WEATHER_REFRESH_SEC) {
+    if ((weather_fetched_at == 0 || now - weather_fetched_at >= WEATHER_REFRESH_SEC) &&
+        (weather_attempt_at == 0 || now - weather_attempt_at >= RETRY_SEC || now < weather_attempt_at)) {
+        weather_attempt_at = now;
         fetch_weather();
         did = 1;
+    }
+    if (net_by_us) { /* save battery: shut Wi-Fi down again if we were the ones who started it */
+        NetDisconnect();
+        net_by_us = 0;
+        logmsg("Wi-Fi disconnected");
     }
     return did;
 }
@@ -631,11 +671,12 @@ static void tick() {
 }
 
 static int main_handler(int type, int par1, int par2) {
+    (void)par2;
     switch (type) {
         case EVT_INIT:
             logmsg("EVT_INIT: start");
             trim_log();
-            SetGSensor(); /* enable rotation events */
+            SetOrientation(0); /* the layout is portrait-only */
             screen_w = ScreenWidth();
             screen_h = ScreenHeight();
             open_fonts();
@@ -652,17 +693,10 @@ static int main_handler(int type, int par1, int par2) {
             schedule_next_tick();
             logmsg("EVT_INIT: done");
             break;
-        case EVT_ORIENTATION:
-            logmsg("EVT_ORIENTATION: par1=%d", par1);
-            SetGlobalOrientation(par1);
-            screen_w = ScreenWidth();
-            screen_h = ScreenHeight();
-            open_fonts();
-            panel_h = 0;
-            draw_dashboard(1);
-            break;
         case EVT_SHOW:
-            draw_dashboard(1); /* returning to the app: clean full refresh */
+            draw_dashboard(1); /* returning to the app / waking up: clean full refresh */
+            if (refresh_data()) draw_dashboard(0);
+            schedule_next_tick(); /* the timer may not have survived sleep; re-arm (no duplicates) */
             break;
         case EVT_KEYPRESS:
             if (par1 == KEY_BACK || par1 == KEY_HOME) {
