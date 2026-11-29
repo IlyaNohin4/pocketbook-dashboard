@@ -9,6 +9,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write # needed to publish the build to the "release" branch
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,7 +20,7 @@ jobs:
         run: docker build -t pb-apps .
 
       - name: Build dashboard.app
-        run: docker run --rm --volume="$PWD":/src -w /src/dashboard pb-apps make
+        run: docker run --rm --volume="$PWD":/src -w /src/dashboard pb-apps make VERSION=${{ github.run_number }}
 
       - name: List build output
         run: ls -la dashboard/*.app
@@ -30,3 +32,18 @@ jobs:
           path: |
             dashboard/*.app
           if-no-files-found: error
+
+      # The reader downloads these two files over plain HTTPS (raw.githubusercontent.com,
+      # no redirects, no token) to update itself. Requires the repository to be public.
+      - name: Publish build to the release branch
+        run: |
+          rm -rf /tmp/rel && mkdir /tmp/rel
+          cp dashboard/dashboard.app /tmp/rel/dashboard.app
+          printf '%s' "${{ github.run_number }}" > /tmp/rel/version.txt
+          cd /tmp/rel
+          git init -q -b release
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add .
+          git commit -qm "build ${{ github.run_number }} (${{ github.sha }})"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" release

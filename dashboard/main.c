@@ -7,6 +7,10 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+#ifndef APP_VERSION
+#define APP_VERSION 0 /* injected by the build: make VERSION=<run number> */
+#endif
+
 /* ---- debug logging ---- */
 #define LOG_FILE CONFIGPATH "/dashboard.log"
 #define LOG_MAX_BYTES (64 * 1024) /* truncate the log on startup if bigger */
@@ -74,6 +78,13 @@ static double hourly_temp[HOURLY_MAX];
 static int hourly_code[HOURLY_MAX];
 static int hourly_day[HOURLY_MAX];
 static time_t loc_attempt_at = 0, weather_attempt_at = 0;
+/* self-update: the build publishes dashboard.app + version.txt on the "release" branch */
+#define UPDATE_BASE "https://raw.githubusercontent.com/IlyaNohin4/pocketbook-apps/release/"
+#define UPDATE_MAX_BYTES (2 * 1024 * 1024)
+static char self_path[256] = "";
+static long update_checked_hour = -1;
+static int update_ready = 0; /* a newer build was installed; takes effect after reopening the app */
+
 static int weather_last_ok = 1; /* did the last weather attempt succeed? */
 static int net_by_us = 0; /* we brought Wi-Fi up, so we shut it down again */
 
@@ -543,6 +554,10 @@ static void draw_dashboard(int full) {
         snprintf(upd, sizeof(upd), "%s  Connecting...", loc_city);
     }
     right_text(font_small, DGRAY, R, y + (font_place->height - font_small->height), upd);
+    if (update_ready) { /* second line, right under the status text */
+        right_text(font_small, BLACK, R, y + (font_place->height - font_small->height) + font_small->height + 2,
+                   "New version installed - reopen the app");
+    }
     y += font_place->height + h / 100;
     DrawLine(M, y, R, y, BLACK);
     y += h / 60;
@@ -640,6 +655,63 @@ static void schedule_next_tick() {
     SetHardTimer("dashboard_tick", tick, ms);
 }
 
+/* ---- self-update (checked once per hour; any failure leaves the current app untouched) ---- */
+static int write_file(const char *path, const void *data, int size) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = (fwrite(data, 1, size, f) == (size_t)size);
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
+
+static void check_update() {
+    if (!self_path[0]) { logmsg("update: own path unknown, skipping"); return; }
+    ensure_network();
+
+    int size = 0, err = 0;
+    char *vdata = (char *)QuickDownloadExt2(UPDATE_BASE "version.txt", &size, 15, NULL, NULL, &err);
+    if (!vdata || size <= 0 || size > 16) {
+        logmsg("update: no version info (size=%d err=%d)", size, err);
+        if (vdata) free(vdata);
+        return;
+    }
+    char vbuf[24];
+    memcpy(vbuf, vdata, size);
+    vbuf[size] = 0;
+    free(vdata);
+    long remote = atol(vbuf);
+    logmsg("update: remote version %ld, local %d", remote, APP_VERSION);
+    if (remote <= APP_VERSION || update_ready) return;
+
+    size = 0; err = 0;
+    unsigned char *bin = (unsigned char *)QuickDownloadExt2(UPDATE_BASE "dashboard.app", &size, 60, NULL, NULL, &err);
+    /* sanity: plausible size, ELF magic, ARM machine type (0x28 at offset 18) */
+    if (!bin || size < 10000 || size > UPDATE_MAX_BYTES || memcmp(bin, "\x7f" "ELF", 4) != 0 || bin[18] != 0x28) {
+        logmsg("update: bad download (size=%d err=%d), keeping current version", size, err);
+        if (bin) free(bin);
+        return;
+    }
+
+    /* temp / backup names must NOT end in .app, or the launcher lists them as apps */
+    char tmp[300], prev[300];
+    snprintf(tmp, sizeof(tmp), "%s.new", self_path);
+    snprintf(prev, sizeof(prev), "%s.prev", self_path);
+    int ok = write_file(tmp, bin, size);
+    free(bin);
+    if (!ok) { logmsg("update: cannot write %s", tmp); remove(tmp); return; }
+
+    remove(prev);
+    if (rename(self_path, prev) != 0) { logmsg("update: cannot move current app aside"); remove(tmp); return; }
+    if (rename(tmp, self_path) != 0) {
+        logmsg("update: cannot install new app, restoring old one");
+        rename(prev, self_path);
+        remove(tmp);
+        return;
+    }
+    update_ready = 1;
+    logmsg("update: installed version %ld (old one kept as %s)", remote, prev);
+}
+
 /* local calendar hour a timestamp falls into */
 static long hour_id(time_t ts) {
     struct tm tm = *localtime(&ts);
@@ -668,6 +740,12 @@ static int refresh_data(int at_start) {
         (weather_attempt_at == 0 || now - weather_attempt_at >= RETRY_SEC || now < weather_attempt_at)) {
         weather_attempt_at = now;
         fetch_weather();
+        did = 1;
+    }
+    now = time(NULL);
+    if ((at_start || update_checked_hour != hour_id(now)) && !update_ready) {
+        update_checked_hour = hour_id(now);
+        check_update();
         did = 1;
     }
     if (net_by_us) { /* save battery: shut Wi-Fi down again if we were the ones who started it */
@@ -751,8 +829,9 @@ static int main_handler(int type, int par1, int par2) {
     return 0;
 }
 
-int main() {
-    logmsg("==== main() starting, pid=%d ====", (int)getpid());
+int main(int argc, char **argv) {
+    if (argc > 0 && argv[0] && argv[0][0] == '/') snprintf(self_path, sizeof(self_path), "%s", argv[0]);
+    logmsg("==== main() starting, pid=%d, version=%d, path=%s ====", (int)getpid(), APP_VERSION, self_path);
     InkViewMain(main_handler);
     logmsg("==== InkViewMain returned ====");
     return 0;
