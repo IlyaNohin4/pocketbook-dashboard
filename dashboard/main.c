@@ -5,9 +5,11 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
-/* ---- debug logging (same approach as clock/notes) ---- */
+/* ---- debug logging ---- */
 #define LOG_FILE CONFIGPATH "/dashboard.log"
+#define LOG_MAX_BYTES (64 * 1024) /* truncate the log on startup if bigger */
 
 static void logmsg(const char *fmt, ...) {
     FILE *f = fopen(LOG_FILE, "a");
@@ -23,33 +25,59 @@ static void logmsg(const char *fmt, ...) {
     fclose(f);
 }
 
-/* ---- weather: Open-Meteo, no API key needed. Default location is Kyiv;
-   edit KYIV_LAT/KYIV_LON below to change it. ---- */
-#define WEATHER_LAT "50.4501"
-#define WEATHER_LON "30.5234"
+static void trim_log() {
+    struct stat st;
+    if (stat(LOG_FILE, &st) == 0 && st.st_size > LOG_MAX_BYTES) {
+        FILE *f = fopen(LOG_FILE, "w"); /* start over */
+        if (f) fclose(f);
+    }
+}
+
+/* ---- weather: Open-Meteo, no API key. Default location: Kyiv ---- */
+#define PLACE_NAME "Kyiv"
 #define WEATHER_URL \
-    "https://api.open-meteo.com/v1/forecast?latitude=" WEATHER_LAT \
-    "&longitude=" WEATHER_LON "&current_weather=true"
+    "https://api.open-meteo.com/v1/forecast?latitude=50.4501&longitude=30.5234" \
+    "&current_weather=true&hourly=temperature_2m,weathercode" \
+    "&daily=temperature_2m_max,temperature_2m_min,weathercode" \
+    "&timezone=auto&forecast_days=2"
 
 #define WEATHER_CACHE CONFIGPATH "/dashboard_weather.cache"
-#define WEATHER_REFRESH_SEC (30 * 60) /* refresh at most every 30 minutes */
+#define WEATHER_REFRESH_SEC (30 * 60)
+#define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
+#define HOURLY_MAX 48
+#define HOURS_SHOWN 6
 
 static double weather_temp = 0;
 static int weather_code = -1; /* -1 = no data yet */
 static time_t weather_fetched_at = 0;
+static double today_max, today_min, tomorrow_max, tomorrow_min;
+static int have_daily = 0;
+static int hourly_start_hour = 0;
+static int hourly_count = 0;
+static double hourly_temp[HOURLY_MAX];
+static int hourly_code[HOURLY_MAX];
 
-static int screen_w, screen_h;
-static ifont *font_time;
-static ifont *font_date;
-static ifont *font_weather;
-static ifont *font_small;
-static int panel_h;
+/* ---- screen / fonts / icons ---- */
+static int screen_w, screen_h, panel_h;
+static int fonts_open = 0;
+static ifont *font_time, *font_place, *font_tabs, *font_temp_big;
+static ifont *font_label, *font_value, *font_small;
 
-static int second_counter = 0;
-static void tick(); /* forward declaration - defined below, used in EVT_INIT */
+#define ICON_COUNT 10
+static const char *icon_names[ICON_COUNT] = {
+    "sun", "partly", "partly-night", "moon", "cloud",
+    "fog", "drizzle", "rain", "snow", "storm"
+};
+static ibitmap *icon_big[ICON_COUNT];
+static ibitmap *icon_small[ICON_COUNT];
+static int icons_loaded = 0;
 
-/* very small, purpose-built JSON scrape - good enough for Open-Meteo's
-   flat "current_weather" object, not a general JSON parser */
+/* hour (local, year/yday/hour packed) of the last full e-ink refresh */
+static long last_full_key = -1;
+
+static void tick(); /* forward declaration */
+
+/* ---- tiny JSON helpers (purpose-built for Open-Meteo, not general) ---- */
 static int extract_number(const char *json, const char *key, double *out) {
     const char *p = strstr(json, key);
     if (!p) return 0;
@@ -59,7 +87,27 @@ static int extract_number(const char *json, const char *key, double *out) {
     return sscanf(p, "%lf", out) == 1;
 }
 
-/* WMO weather codes (used by Open-Meteo) collapsed into short descriptions */
+/* parse "key":[1.0,2.0,...] starting the search at `from`; returns count */
+static int extract_array(const char *from, const char *key, double *out, int max) {
+    const char *p = strstr(from, key);
+    if (!p) return 0;
+    p = strchr(p, '[');
+    if (!p) return 0;
+    p++;
+    int n = 0;
+    while (n < max) {
+        char *end;
+        double v = strtod(p, &end);
+        if (end == p) break;
+        out[n++] = v;
+        p = end;
+        while (*p == ' ') p++;
+        if (*p == ',') p++;
+        else break;
+    }
+    return n;
+}
+
 static const char *weather_code_text(int code) {
     if (code == 0) return "Clear sky";
     if (code >= 1 && code <= 3) return "Partly cloudy";
@@ -73,32 +121,74 @@ static const char *weather_code_text(int code) {
     return "Unknown";
 }
 
+/* WMO code -> icon index (night variants for clear / partly cloudy) */
+static int icon_for(int code, int hour) {
+    int night = (hour < 6 || hour >= 21);
+    if (code == 0) return night ? 3 : 0;
+    if (code == 1 || code == 2) return night ? 2 : 1;
+    if (code == 3) return 4;
+    if (code == 45 || code == 48) return 5;
+    if (code >= 51 && code <= 57) return 6;
+    if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return 7;
+    if ((code >= 71 && code <= 77) || (code >= 85 && code <= 86)) return 8;
+    if (code >= 95) return 9;
+    return 4;
+}
+
+static void load_icons() {
+    if (icons_loaded) return;
+    icons_loaded = 1;
+    for (int i = 0; i < ICON_COUNT; i++) {
+        char path[160];
+        snprintf(path, sizeof(path), "%s%s-120.png", ICON_DIR, icon_names[i]);
+        icon_big[i] = LoadPNG(path, 0);
+        snprintf(path, sizeof(path), "%s%s-48.png", ICON_DIR, icon_names[i]);
+        icon_small[i] = LoadPNG(path, 0);
+        if (!icon_big[i] || !icon_small[i])
+            logmsg("icon '%s' failed to load (big=%p small=%p), will fall back", icon_names[i],
+                   (void *)icon_big[i], (void *)icon_small[i]);
+    }
+}
+
+/* ---- cache ---- */
 static void save_weather_cache() {
     FILE *f = fopen(WEATHER_CACHE, "w");
     if (!f) return;
     fprintf(f, "temp=%.1f\ncode=%d\nfetched_at=%ld\n", weather_temp, weather_code, (long)weather_fetched_at);
+    fprintf(f, "today_max=%.1f\ntoday_min=%.1f\ntomorrow_max=%.1f\ntomorrow_min=%.1f\nhave_daily=%d\n",
+            today_max, today_min, tomorrow_max, tomorrow_min, have_daily);
+    fprintf(f, "hourly_start_hour=%d\nhourly_count=%d\n", hourly_start_hour, hourly_count);
+    for (int i = 0; i < hourly_count; i++) fprintf(f, "h%d=%.1f,%d\n", i, hourly_temp[i], hourly_code[i]);
     fclose(f);
 }
 
 static void load_weather_cache() {
     FILE *f = fopen(WEATHER_CACHE, "r");
     if (!f) return;
-    char line[64];
+    char line[96];
     while (fgets(line, sizeof(line), f)) {
-        double d; long l;
+        double d, d2;
+        long l, l2;
+        int idx;
         if (sscanf(line, "temp=%lf", &d) == 1) weather_temp = d;
         else if (sscanf(line, "code=%ld", &l) == 1) weather_code = (int)l;
         else if (sscanf(line, "fetched_at=%ld", &l) == 1) weather_fetched_at = (time_t)l;
+        else if (sscanf(line, "today_max=%lf", &d) == 1) today_max = d;
+        else if (sscanf(line, "today_min=%lf", &d) == 1) today_min = d;
+        else if (sscanf(line, "tomorrow_max=%lf", &d) == 1) tomorrow_max = d;
+        else if (sscanf(line, "tomorrow_min=%lf", &d) == 1) tomorrow_min = d;
+        else if (sscanf(line, "have_daily=%ld", &l) == 1) have_daily = (int)l;
+        else if (sscanf(line, "hourly_start_hour=%ld", &l) == 1) hourly_start_hour = (int)l;
+        else if (sscanf(line, "hourly_count=%ld", &l) == 1) hourly_count = (l > HOURLY_MAX) ? HOURLY_MAX : (int)l;
+        else if (sscanf(line, "h%d=%lf,%ld", &idx, &d2, &l2) == 3) {
+            if (idx >= 0 && idx < HOURLY_MAX) { hourly_temp[idx] = d2; hourly_code[idx] = (int)l2; }
+        }
     }
     fclose(f);
-    logmsg("load_weather_cache: temp=%.1f code=%d fetched_at=%ld", weather_temp, weather_code, (long)weather_fetched_at);
+    logmsg("load_weather_cache: temp=%.1f code=%d hourly_count=%d", weather_temp, weather_code, hourly_count);
 }
 
-/* blocking network fetch - inkview's event loop is single-threaded, so
-   this freezes the UI for the duration of the connect+download. Only
-   called on startup and at most every WEATHER_REFRESH_SEC seconds, and
-   QuickDownload has its own timeout, so the worst case is a bounded
-   pause rather than a hang. */
+/* ---- network fetch (blocking; QuickDownload has a 15 s timeout) ---- */
 static void fetch_weather() {
     logmsg("fetch_weather: start");
 
@@ -111,48 +201,66 @@ static void fetch_weather() {
         logmsg("fetch_weather: already connected to %s", ni->name);
     }
 
-    int size = 0;
-    int err = 0;
+    int size = 0, err = 0;
     void *data = QuickDownloadExt2(WEATHER_URL, &size, 15, NULL, NULL, &err);
     logmsg("fetch_weather: QuickDownloadExt2 size=%d err=%d", size, err);
 
-    if (data && size > 0) {
-        char *json = (char *)malloc(size + 1);
-        if (json) {
-            memcpy(json, data, size);
-            json[size] = 0;
-            logmsg("fetch_weather: raw response: %s", json);
-
-            /* The response also has a "temperature" key (as a string, e.g.
-               "°C") inside "current_weather_units", before the real numeric
-               one inside "current_weather". Jump past the units block so we
-               only match the numbers. */
-            const char *cw = strstr(json, "\"current_weather\":");
-            if (!cw) cw = json;
-
-            double temp;
-            double code;
-            int ok_temp = extract_number(cw, "\"temperature\"", &temp);
-            int ok_code = extract_number(cw, "\"weathercode\"", &code);
-            if (ok_temp && ok_code) {
-                weather_temp = temp;
-                weather_code = (int)code;
-                weather_fetched_at = time(NULL);
-                save_weather_cache();
-                logmsg("fetch_weather: parsed temp=%.1f code=%d", weather_temp, weather_code);
-            } else {
-                logmsg("fetch_weather: failed to parse response (ok_temp=%d ok_code=%d)", ok_temp, ok_code);
-            }
-            free(json);
-        }
-        free(data);
-    } else {
+    if (!data || size <= 0) {
         logmsg("fetch_weather: no data (network/API issue)");
+        if (data) free(data);
+        return;
     }
+
+    char *json = (char *)malloc(size + 1);
+    if (json) {
+        memcpy(json, data, size);
+        json[size] = 0;
+
+        /* skip "current_weather_units" which also has a string "temperature" */
+        const char *cw = strstr(json, "\"current_weather\":");
+        if (!cw) cw = json;
+        double temp, code;
+        if (extract_number(cw, "\"temperature\"", &temp) && extract_number(cw, "\"weathercode\"", &code)) {
+            weather_temp = temp;
+            weather_code = (int)code;
+            weather_fetched_at = time(NULL);
+            logmsg("fetch_weather: parsed current temp=%.1f code=%d", weather_temp, weather_code);
+
+            /* hourly: data starts at 00:00 local today (timezone=auto) */
+            const char *hr = strstr(json, "\"hourly\":");
+            if (hr) {
+                double t48[HOURLY_MAX], c48[HOURLY_MAX];
+                int nt = extract_array(hr, "\"temperature_2m\"", t48, HOURLY_MAX);
+                int nc = extract_array(hr, "\"weathercode\"", c48, HOURLY_MAX);
+                int n = nt < nc ? nt : nc;
+                for (int i = 0; i < n; i++) { hourly_temp[i] = t48[i]; hourly_code[i] = (int)c48[i]; }
+                hourly_count = n;
+                hourly_start_hour = 0;
+                logmsg("fetch_weather: parsed %d hourly entries", n);
+            }
+
+            const char *dl = strstr(json, "\"daily\":");
+            if (dl) {
+                double mx[2], mn[2];
+                if (extract_array(dl, "\"temperature_2m_max\"", mx, 2) == 2 &&
+                    extract_array(dl, "\"temperature_2m_min\"", mn, 2) == 2) {
+                    today_max = mx[0]; today_min = mn[0];
+                    tomorrow_max = mx[1]; tomorrow_min = mn[1];
+                    have_daily = 1;
+                    logmsg("fetch_weather: today %.0f/%.0f tomorrow %.0f/%.0f",
+                           today_max, today_min, tomorrow_max, tomorrow_min);
+                }
+            }
+            save_weather_cache();
+        } else {
+            logmsg("fetch_weather: failed to parse current conditions");
+        }
+        free(json);
+    }
+    free(data);
 }
 
-/* English weekday/month names - avoids strftime's locale dependence,
-   same reasoning as the clock app */
+/* ---- drawing ---- */
 static const char *weekday_names[7] = {
     "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
 };
@@ -161,82 +269,207 @@ static const char *month_names[12] = {
     "July", "August", "September", "October", "November", "December"
 };
 
-static void center_text(ifont *f, int color, int y, const char *s) {
-    SetFont(f, color);
-    int w = StringWidth(s);
-    DrawString((screen_w - w) / 2, y, s);
+static void close_fonts() {
+    if (!fonts_open) return;
+    ifont **all[] = { &font_time, &font_place, &font_tabs, &font_temp_big,
+                      &font_label, &font_value, &font_small };
+    for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        if (*all[i]) { CloseFont(*all[i]); *all[i] = NULL; }
+    }
+    fonts_open = 0;
 }
 
-static void draw_dashboard() {
+static void open_fonts() {
+    close_fonts();
+    int base = screen_w < screen_h ? screen_w : screen_h; /* keep sizes sane in landscape */
+    font_time     = OpenFont("LiberationSans-Bold", base / 5, 1);
+    font_place    = OpenFont("LiberationSans-Bold", base / 18, 1);
+    font_tabs     = OpenFont("LiberationSans", base / 24, 1);
+    font_temp_big = OpenFont("LiberationSans-Bold", base / 8, 1);
+    font_label    = OpenFont("LiberationSans", base / 22, 1);
+    font_value    = OpenFont("LiberationSans-Bold", base / 24, 1);
+    font_small    = OpenFont("LiberationSans", base / 32, 1);
+    fonts_open = 1;
+}
+
+static void center_text(ifont *f, int color, int cx, int y, const char *s) {
+    SetFont(f, color);
+    DrawString(cx - StringWidth(s) / 2, y, s);
+}
+
+static void draw_icon(ibitmap *bmp, int x, int y, int size) {
+    if (bmp) {
+        DrawBitmap(x, y, bmp);
+    } else { /* fallback: empty box */
+        DrawRect(x, y, size, size, DGRAY);
+    }
+}
+
+static void draw_dashboard(int full) {
     time_t now = time(NULL);
-    struct tm *t = localtime(&now);
+    struct tm tmnow = *localtime(&now); /* copy: localtime() reuses its buffer */
+    struct tm *t = &tmnow;
 
     int top = panel_h;
-    FillArea(0, top, screen_w, screen_h - top, WHITE);
+    int h = screen_h - top;
+    int cx = screen_w / 2;
+    FillArea(0, top, screen_w, h, WHITE);
 
+    /* place + date */
+    int y = top + h / 30;
+    center_text(font_place, BLACK, cx, y, PLACE_NAME);
+    y += font_place->height + 4;
+    char datebuf[64];
+    snprintf(datebuf, sizeof(datebuf), "%s, %d %s", weekday_names[t->tm_wday], t->tm_mday, month_names[t->tm_mon]);
+    center_text(font_tabs, DGRAY, cx, y, datebuf);
+
+    /* time */
+    y += font_tabs->height + h / 40;
     char timebuf[16];
     snprintf(timebuf, sizeof(timebuf), "%02d:%02d", t->tm_hour, t->tm_min);
-    char datebuf[64];
-    snprintf(datebuf, sizeof(datebuf), "%s, %d %s %d",
-             weekday_names[t->tm_wday], t->tm_mday, month_names[t->tm_mon], t->tm_year + 1900);
+    center_text(font_time, BLACK, cx, y, timebuf);
+    y += font_time->height + h / 40;
 
-    int y = top + (screen_h - top) / 6;
-    center_text(font_time, BLACK, y, timebuf);
-    y += font_time->height + 10;
-    center_text(font_date, BLACK, y, datebuf);
+    DrawLine(screen_w / 8, y, screen_w - screen_w / 8, y, BLACK);
+    y += h / 40;
 
-    y += font_date->height + (screen_h - top) / 10;
-    DrawLine(screen_w / 6, y, screen_w - screen_w / 6, y, BLACK);
-    y += (screen_h - top) / 14;
-
-    char weatherbuf[64];
+    /* current weather: icon + big temperature */
     if (weather_code == -1) {
-        snprintf(weatherbuf, sizeof(weatherbuf), "Weather unavailable");
+        center_text(font_label, BLACK, cx, y + h / 20, "Weather unavailable");
+        y += h / 8;
     } else {
-        snprintf(weatherbuf, sizeof(weatherbuf), "%.0f C - %s", weather_temp, weather_code_text(weather_code));
-    }
-    center_text(font_weather, BLACK, y, weatherbuf);
+        int idx = icon_for(weather_code, t->tm_hour);
+        int isz = 120;
+        int tw;
+        char tbuf[16];
+        snprintf(tbuf, sizeof(tbuf), "%.0f", weather_temp);
+        SetFont(font_temp_big, BLACK);
+        tw = StringWidth(tbuf);
+        int gap = 20;
+        int total = isz + gap + tw;
+        int x0 = cx - total / 2;
+        draw_icon(icon_big[idx], x0, y, isz);
+        DrawString(x0 + isz + gap, y + (isz - font_temp_big->height) / 2, tbuf);
+        y += isz + 6;
+        center_text(font_label, BLACK, cx, y, weather_code_text(weather_code));
+        y += font_label->height + h / 40;
 
-    y += font_weather->height + 10;
+        if (have_daily) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "Today  %.0f / %.0f", today_max, today_min);
+            center_text(font_value, BLACK, cx, y, buf);
+            y += font_value->height + 4;
+            snprintf(buf, sizeof(buf), "Tomorrow  %.0f / %.0f", tomorrow_max, tomorrow_min);
+            center_text(font_value, DGRAY, cx, y, buf);
+            y += font_value->height + h / 40;
+        }
+
+        /* hourly strip: next HOURS_SHOWN hours */
+        if (hourly_count > 0) {
+            DrawLine(screen_w / 8, y, screen_w - screen_w / 8, y, LGRAY);
+            y += h / 60;
+            int col_w = screen_w / HOURS_SHOWN;
+            for (int i = 0; i < HOURS_SHOWN; i++) {
+                int hi = t->tm_hour + 1 + i - hourly_start_hour;
+                if (hi < 0 || hi >= hourly_count) continue;
+                int ccx = col_w * i + col_w / 2;
+                char hb[16];
+                snprintf(hb, sizeof(hb), "%02d:00", (t->tm_hour + 1 + i) % 24);
+                center_text(font_small, DGRAY, ccx, y, hb);
+                int ii = icon_for(hourly_code[hi], (t->tm_hour + 1 + i) % 24);
+                draw_icon(icon_small[ii], ccx - 24, y + font_small->height + 2, 48);
+                char tb[16];
+                snprintf(tb, sizeof(tb), "%.0f", hourly_temp[hi]);
+                center_text(font_value, BLACK, ccx, y + font_small->height + 54, tb);
+            }
+        }
+    }
+
+    /* footer */
     if (weather_fetched_at > 0) {
-        struct tm *ft = localtime(&weather_fetched_at);
+        struct tm ft = *localtime(&weather_fetched_at);
         char agobuf[48];
-        snprintf(agobuf, sizeof(agobuf), "Updated %02d:%02d", ft->tm_hour, ft->tm_min);
-        center_text(font_small, DGRAY, y, agobuf);
+        snprintf(agobuf, sizeof(agobuf), "Updated %02d:%02d", ft.tm_hour, ft.tm_min);
+        center_text(font_small, DGRAY, cx, screen_h - font_small->height - 6, agobuf);
     } else {
-        center_text(font_small, DGRAY, y, "Connecting...");
+        center_text(font_small, DGRAY, cx, screen_h - font_small->height - 6, "Connecting...");
     }
 
-    FullUpdate();
+    if (full) {
+        FullUpdate();
+        last_full_key = (long)t->tm_year * 10000L + t->tm_yday * 24L + t->tm_hour;
+    } else {
+        SoftUpdate();
+    }
+}
+
+/* ---- timing ---- */
+static long hour_key(const struct tm *t) {
+    return (long)t->tm_year * 10000L + t->tm_yday * 24L + t->tm_hour;
+}
+
+/* InkView hard timers fire ONCE, so tick() has to re-arm itself every time.
+   We aim at the start of the next minute (+0.3 s margin so tm_min has
+   rolled over), which also makes the hourly refresh land on hh:00. */
+static void schedule_next_tick() {
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    int ms = (60 - t->tm_sec) * 1000 + 300;
+    ClearTimer(tick);
+    SetHardTimer("dashboard_tick", tick, ms);
+}
+
+static void tick() {
+    time_t now = time(NULL);
+    struct tm tmnow = *localtime(&now);
+
+    /* full e-ink refresh once per hour (first tick of a new hour, i.e. :00);
+       partial refresh for the other minutes */
+    int new_hour = (hour_key(&tmnow) != last_full_key);
+    draw_dashboard(new_hour);
+
+    /* refresh weather AFTER drawing so the clock never waits for the network */
+    if (weather_fetched_at == 0 || now - weather_fetched_at >= WEATHER_REFRESH_SEC) {
+        fetch_weather();
+        draw_dashboard(0);
+    }
+
+    schedule_next_tick();
 }
 
 static int main_handler(int type, int par1, int par2) {
-    logmsg("handler: type=%d par1=%d par2=%d", type, par1, par2);
     switch (type) {
         case EVT_INIT:
             logmsg("EVT_INIT: start");
+            trim_log();
+            SetGSensor(); /* enable rotation events */
             screen_w = ScreenWidth();
             screen_h = ScreenHeight();
-
-            font_time = OpenFont("LiberationSans-Bold", screen_w / 6, 1);
-            font_date = OpenFont("LiberationSans", screen_w / 20, 1);
-            font_weather = OpenFont("LiberationSans-Bold", screen_w / 18, 1);
-            font_small = OpenFont("LiberationSans", screen_w / 30, 1);
-
+            open_fonts();
+            load_icons();
             SetPanelType(PANEL_ENABLED);
             panel_h = PanelHeight();
 
             load_weather_cache();
-            draw_dashboard(); /* show time + cached weather immediately */
+            draw_dashboard(1); /* time + cached weather immediately */
 
-            fetch_weather(); /* blocking; first fetch happens right away */
-            draw_dashboard();
+            fetch_weather();
+            draw_dashboard(0);
 
-            SetHardTimer("dashboard_tick", tick, 1000);
+            schedule_next_tick();
             logmsg("EVT_INIT: done");
             break;
+        case EVT_ORIENTATION:
+            logmsg("EVT_ORIENTATION: par1=%d", par1);
+            SetGlobalOrientation(par1);
+            screen_w = ScreenWidth();
+            screen_h = ScreenHeight();
+            open_fonts();
+            panel_h = PanelHeight();
+            draw_dashboard(1);
+            break;
         case EVT_SHOW:
-            draw_dashboard();
+            draw_dashboard(1); /* returning to the app: clean full refresh */
             break;
         case EVT_KEYPRESS:
             if (par1 == KEY_BACK || par1 == KEY_HOME) {
@@ -250,20 +483,6 @@ static int main_handler(int type, int par1, int par2) {
             break;
     }
     return 0;
-}
-
-static void tick() {
-    second_counter++;
-    /* redraw the clock every 20s (not every second - this is e-ink, not
-       a real-time display, and frequent full redraws just waste battery
-       and cause visible flashing) */
-    if (second_counter % 20 == 0) {
-        time_t now = time(NULL);
-        if (weather_fetched_at == 0 || now - weather_fetched_at >= WEATHER_REFRESH_SEC) {
-            fetch_weather();
-        }
-        draw_dashboard();
-    }
 }
 
 int main() {
