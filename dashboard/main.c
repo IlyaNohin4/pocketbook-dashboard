@@ -60,7 +60,7 @@ static time_t loc_fetched_at = 0;
 #define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
 #define HOURLY_MAX 48
 #define HOURS_SHOWN 8
-#define FULL_REFRESH_MIN 60 /* full e-ink refresh every N minutes; 60 = once per hour, at :00 */
+#define FULL_REFRESH_MIN 30 /* full e-ink refresh every N minutes: here at :00 and :30 (weather still refreshes only at :00) */
 
 static double weather_temp = 0;
 static int weather_code = -1; /* -1 = no data yet */
