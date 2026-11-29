@@ -56,6 +56,7 @@ static time_t loc_fetched_at = 0;
 #define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
 #define HOURLY_MAX 48
 #define HOURS_SHOWN 6
+#define FULL_REFRESH_MIN 15 /* full e-ink refresh every N minutes (:00, :15, :30, :45) to clear ghosting */
 
 static double weather_temp = 0;
 static int weather_code = -1; /* -1 = no data yet */
@@ -86,6 +87,7 @@ static int icons_loaded = 0;
 static long last_full_key = -1;
 
 static void tick(); /* forward declaration */
+static long hour_key(const struct tm *t);
 
 /* ---- tiny JSON helpers (purpose-built for Open-Meteo, not general) ---- */
 static int extract_number(const char *json, const char *key, double *out) {
@@ -508,15 +510,16 @@ static void draw_dashboard(int full) {
 
     if (full) {
         FullUpdate();
-        last_full_key = (long)t->tm_year * 10000L + t->tm_yday * 24L + t->tm_hour;
+        last_full_key = hour_key(t);
     } else {
         SoftUpdate();
     }
 }
 
 /* ---- timing ---- */
+/* identifies the current FULL_REFRESH_MIN-minute slot, e.g. 14:15-14:29 */
 static long hour_key(const struct tm *t) {
-    return (long)t->tm_year * 10000L + t->tm_yday * 24L + t->tm_hour;
+    return ((long)t->tm_year * 10000L + t->tm_yday * 24L + t->tm_hour) * 60 + (t->tm_min / FULL_REFRESH_MIN) * FULL_REFRESH_MIN;
 }
 
 /* InkView hard timers fire ONCE, so tick() has to re-arm itself every time.
@@ -550,10 +553,10 @@ static void tick() {
     time_t now = time(NULL);
     struct tm tmnow = *localtime(&now);
 
-    /* full e-ink refresh once per hour (first tick of a new hour, i.e. :00);
-       partial refresh for the other minutes */
-    int new_hour = (hour_key(&tmnow) != last_full_key);
-    draw_dashboard(new_hour);
+    /* full e-ink refresh on the first tick of every FULL_REFRESH_MIN slot
+       (:00, :15, :30, :45); partial refresh for the other minutes */
+    int new_slot = (hour_key(&tmnow) != last_full_key);
+    draw_dashboard(new_slot);
 
     /* refresh weather AFTER drawing so the clock never waits for the network */
     if (refresh_data()) draw_dashboard(0);
