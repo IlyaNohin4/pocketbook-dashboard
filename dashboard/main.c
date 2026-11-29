@@ -52,6 +52,7 @@ static char loc_city[48] = DEFAULT_CITY;
 static time_t loc_fetched_at = 0;
 
 #define WEATHER_CACHE CONFIGPATH "/dashboard_weather.cache"
+#define KEEP_AWAKE 1 /* 1 = forbid sleep / auto power-off while the dashboard runs (more battery use) */
 #define RETRY_SEC (5 * 60) /* after a failed/attempted fetch, wait this long before trying again */
 #define WEATHER_REFRESH_SEC (55 * 60) /* ~hourly; 55 min so the :00 tick always sees it as stale */
 #define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
@@ -622,6 +623,9 @@ static long hour_key(const struct tm *t) {
    We aim at the start of the next minute (+0.3 s margin so tm_min has
    rolled over), which also makes the hourly refresh land on hh:00. */
 static void schedule_next_tick() {
+#if KEEP_AWAKE
+    BanSleep(150); /* no sleep for the next 2.5 min; renewed on every tick */
+#endif
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
     int ms = (60 - t->tm_sec) * 1000 + 300;
@@ -677,6 +681,9 @@ static int main_handler(int type, int par1, int par2) {
             logmsg("EVT_INIT: start");
             trim_log();
             SetOrientation(0); /* the layout is portrait-only */
+#if KEEP_AWAKE
+            SetAutoPowerOff(0);
+#endif
             screen_w = ScreenWidth();
             screen_h = ScreenHeight();
             open_fonts();
@@ -706,6 +713,9 @@ static int main_handler(int type, int par1, int par2) {
             break;
         case EVT_EXIT:
             ClearTimer(tick);
+#if KEEP_AWAKE
+            SetAutoPowerOff(1); /* give the normal power settings back */
+#endif
             logmsg("EVT_EXIT");
             break;
     }
