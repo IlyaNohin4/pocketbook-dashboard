@@ -33,13 +33,23 @@ static void trim_log() {
     }
 }
 
-/* ---- weather: Open-Meteo, no API key. Default location: Kyiv ---- */
-#define PLACE_NAME "Kyiv"
-#define WEATHER_URL \
-    "https://api.open-meteo.com/v1/forecast?latitude=50.4501&longitude=30.5234" \
+/* ---- weather: Open-Meteo, no API key. Location comes from the IP
+   (ipwho.is, HTTPS, no key); Kyiv is the fallback if it can't be determined ---- */
+#define DEFAULT_CITY "Kyiv"
+#define DEFAULT_LAT 50.4501
+#define DEFAULT_LON 30.5234
+#define GEO_URL "https://ipwho.is/"
+#define GEO_CACHE CONFIGPATH "/dashboard_location.cache"
+#define GEO_REFRESH_SEC (24 * 3600) /* re-detect the location once a day */
+#define WEATHER_URL_FMT \
+    "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f" \
     "&current_weather=true&hourly=temperature_2m,weathercode" \
     "&daily=temperature_2m_max,temperature_2m_min,weathercode" \
     "&timezone=auto&forecast_days=2"
+
+static double loc_lat = DEFAULT_LAT, loc_lon = DEFAULT_LON;
+static char loc_city[48] = DEFAULT_CITY;
+static time_t loc_fetched_at = 0;
 
 #define WEATHER_CACHE CONFIGPATH "/dashboard_weather.cache"
 #define WEATHER_REFRESH_SEC (30 * 60)
@@ -188,21 +198,122 @@ static void load_weather_cache() {
     logmsg("load_weather_cache: temp=%.1f code=%d hourly_count=%d", weather_temp, weather_code, hourly_count);
 }
 
+/* ---- location cache ---- */
+static void save_location_cache() {
+    FILE *f = fopen(GEO_CACHE, "w");
+    if (!f) return;
+    fprintf(f, "lat=%.4f\nlon=%.4f\nfetched_at=%ld\ncity=%s\n", loc_lat, loc_lon, (long)loc_fetched_at, loc_city);
+    fclose(f);
+}
+
+static void load_location_cache() {
+    FILE *f = fopen(GEO_CACHE, "r");
+    if (!f) return;
+    char line[96];
+    while (fgets(line, sizeof(line), f)) {
+        double d;
+        long l;
+        if (sscanf(line, "lat=%lf", &d) == 1) loc_lat = d;
+        else if (sscanf(line, "lon=%lf", &d) == 1) loc_lon = d;
+        else if (sscanf(line, "fetched_at=%ld", &l) == 1) loc_fetched_at = (time_t)l;
+        else if (strncmp(line, "city=", 5) == 0) {
+            snprintf(loc_city, sizeof(loc_city), "%s", line + 5);
+            size_t n = strlen(loc_city);
+            while (n > 0 && (loc_city[n - 1] == '\n' || loc_city[n - 1] == '\r')) loc_city[--n] = 0;
+            if (n == 0) snprintf(loc_city, sizeof(loc_city), "%s", DEFAULT_CITY);
+        }
+    }
+    fclose(f);
+    logmsg("load_location_cache: %s %.4f,%.4f", loc_city, loc_lat, loc_lon);
+}
+
+static void ensure_network() {
+    iv_netinfo *ni = NetInfo();
+    if (!ni || !ni->connected) {
+        logmsg("not connected, calling NetConnect");
+        int rc = NetConnect(NULL);
+        logmsg("NetConnect returned %d", rc);
+    } else {
+        logmsg("already connected to %s", ni->name);
+    }
+}
+
+/* copy the string value of "key":"value" into out (no escape handling; ASCII city names) */
+static int extract_string(const char *json, const char *key, char *out, size_t outsz) {
+    const char *p = strstr(json, key);
+    if (!p) return 0;
+    p = strchr(p, ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ') p++;
+    if (*p != '"') return 0;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < outsz) out[i++] = *p++;
+    out[i] = 0;
+    return i > 0;
+}
+
+/* IP geolocation: city-level accuracy, can be wrong on mobile/VPN connections.
+   On any failure we keep the last known location (or the Kyiv default). */
+static void locate() {
+    logmsg("locate: start");
+    ensure_network();
+
+    int size = 0, err = 0;
+    void *data = QuickDownloadExt2(GEO_URL, &size, 15, NULL, NULL, &err);
+    logmsg("locate: QuickDownloadExt2 size=%d err=%d", size, err);
+    if (!data || size <= 0) {
+        if (data) free(data);
+        logmsg("locate: no data, keeping %s", loc_city);
+        return;
+    }
+
+    char *json = (char *)malloc(size + 1);
+    if (json) {
+        memcpy(json, data, size);
+        json[size] = 0;
+        double lat, lon;
+        char city[48];
+        const char *sp = strstr(json, "\"success\"");
+        int success = 0;
+        if (sp && (sp = strchr(sp, ':')) != NULL) {
+            sp++;
+            while (*sp == ' ') sp++;
+            success = (strncmp(sp, "true", 4) == 0);
+        }
+        if (success &&
+            extract_number(json, "\"latitude\"", &lat) && extract_number(json, "\"longitude\"", &lon) &&
+            lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+            if (!extract_string(json, "\"city\"", city, sizeof(city)))
+                snprintf(city, sizeof(city), "%s", "Unknown");
+            /* new place (> ~0.05 deg) -> throw away the old weather so it is re-fetched */
+            double dl = lat - loc_lat, dn = lon - loc_lon;
+            if (dl * dl + dn * dn > 0.0025) weather_fetched_at = 0;
+            loc_lat = lat;
+            loc_lon = lon;
+            snprintf(loc_city, sizeof(loc_city), "%s", city);
+            loc_fetched_at = time(NULL);
+            save_location_cache();
+            logmsg("locate: %s %.4f,%.4f", loc_city, loc_lat, loc_lon);
+        } else {
+            logmsg("locate: failed to parse response, keeping %s", loc_city);
+        }
+        free(json);
+    }
+    free(data);
+}
+
 /* ---- network fetch (blocking; QuickDownload has a 15 s timeout) ---- */
 static void fetch_weather() {
     logmsg("fetch_weather: start");
+    ensure_network();
 
-    iv_netinfo *ni = NetInfo();
-    if (!ni || !ni->connected) {
-        logmsg("fetch_weather: not connected, calling NetConnect");
-        int rc = NetConnect(NULL);
-        logmsg("fetch_weather: NetConnect returned %d", rc);
-    } else {
-        logmsg("fetch_weather: already connected to %s", ni->name);
-    }
+    char url[400];
+    snprintf(url, sizeof(url), WEATHER_URL_FMT, loc_lat, loc_lon);
 
     int size = 0, err = 0;
-    void *data = QuickDownloadExt2(WEATHER_URL, &size, 15, NULL, NULL, &err);
+    void *data = QuickDownloadExt2(url, &size, 15, NULL, NULL, &err);
     logmsg("fetch_weather: QuickDownloadExt2 size=%d err=%d", size, err);
 
     if (!data || size <= 0) {
@@ -317,7 +428,7 @@ static void draw_dashboard(int full) {
 
     /* place + date */
     int y = top + h / 30;
-    center_text(font_place, BLACK, cx, y, PLACE_NAME);
+    center_text(font_place, BLACK, cx, y, loc_city);
     y += font_place->height + 4;
     char datebuf[64];
     snprintf(datebuf, sizeof(datebuf), "%s, %d %s", weekday_names[t->tm_wday], t->tm_mday, month_names[t->tm_mon]);
@@ -419,6 +530,22 @@ static void schedule_next_tick() {
     SetHardTimer("dashboard_tick", tick, ms);
 }
 
+/* location (daily) + weather (every 30 min); blocking, so call after drawing */
+static int refresh_data() {
+    int did = 0;
+    time_t now = time(NULL);
+    if (loc_fetched_at == 0 || now - loc_fetched_at >= GEO_REFRESH_SEC) {
+        locate();
+        did = 1;
+    }
+    now = time(NULL);
+    if (weather_fetched_at == 0 || now - weather_fetched_at >= WEATHER_REFRESH_SEC) {
+        fetch_weather();
+        did = 1;
+    }
+    return did;
+}
+
 static void tick() {
     time_t now = time(NULL);
     struct tm tmnow = *localtime(&now);
@@ -429,10 +556,7 @@ static void tick() {
     draw_dashboard(new_hour);
 
     /* refresh weather AFTER drawing so the clock never waits for the network */
-    if (weather_fetched_at == 0 || now - weather_fetched_at >= WEATHER_REFRESH_SEC) {
-        fetch_weather();
-        draw_dashboard(0);
-    }
+    if (refresh_data()) draw_dashboard(0);
 
     schedule_next_tick();
 }
@@ -450,11 +574,11 @@ static int main_handler(int type, int par1, int par2) {
             SetPanelType(PANEL_ENABLED);
             panel_h = PanelHeight();
 
+            load_location_cache();
             load_weather_cache();
             draw_dashboard(1); /* time + cached weather immediately */
 
-            fetch_weather();
-            draw_dashboard(0);
+            if (refresh_data()) draw_dashboard(0);
 
             schedule_next_tick();
             logmsg("EVT_INIT: done");
