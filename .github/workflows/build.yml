@@ -17,24 +17,16 @@ jobs:
         timeout-minutes: 10
         run: docker build -t pb-apps .
 
-      - name: Build clock.app
-        run: docker run --rm --volume="$PWD":/src -w /src/clock pb-apps make
-
-      - name: Build notes.app
-        run: docker run --rm --volume="$PWD":/src -w /src/notes pb-apps make
-
       - name: Build dashboard.app
         run: docker run --rm --volume="$PWD":/src -w /src/dashboard pb-apps make
 
       - name: List build output
-        run: ls -la clock/*.app notes/*.app dashboard/*.app
+        run: ls -la dashboard/*.app
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pocketbook-apps-build
           path: |
-            clock/*.app
-            notes/*.app
             dashboard/*.app
           if-no-files-found: error
