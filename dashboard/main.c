@@ -55,7 +55,7 @@ static time_t loc_fetched_at = 0;
 #define WEATHER_REFRESH_SEC (55 * 60) /* ~hourly; 55 min so the :00 tick always sees it as stale */
 #define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
 #define HOURLY_MAX 48
-#define HOURS_SHOWN 6
+#define HOURS_SHOWN 8
 #define FULL_REFRESH_MIN 15 /* full e-ink refresh every N minutes (:00, :15, :30, :45) to clear ghosting */
 
 static double weather_temp = 0;
@@ -394,14 +394,14 @@ static void close_fonts() {
 
 static void open_fonts() {
     close_fonts();
-    int base = screen_w < screen_h ? screen_w : screen_h; /* keep sizes sane in landscape */
-    font_time     = OpenFont("LiberationSans-Bold", base / 5, 1);
-    font_place    = OpenFont("LiberationSans-Bold", base / 18, 1);
-    font_tabs     = OpenFont("LiberationSans", base / 24, 1);
-    font_temp_big = OpenFont("LiberationSans-Bold", base / 8, 1);
-    font_label    = OpenFont("LiberationSans", base / 22, 1);
-    font_value    = OpenFont("LiberationSans-Bold", base / 24, 1);
-    font_small    = OpenFont("LiberationSans", base / 32, 1);
+    int w = screen_w;
+    font_time     = OpenFont("LiberationSans-Bold", w / 6, 1);
+    font_place    = OpenFont("LiberationSans-Bold", w / 22, 1); /* date line */
+    font_tabs     = OpenFont("LiberationSans", w / 24, 1);      /* calendar days */
+    font_temp_big = OpenFont("LiberationSans-Bold", w / 7, 1);
+    font_label    = OpenFont("LiberationSans", w / 26, 1);
+    font_value    = OpenFont("LiberationSans-Bold", w / 26, 1);
+    font_small    = OpenFont("LiberationSans", w / 34, 1);
     fonts_open = 1;
 }
 
@@ -418,95 +418,161 @@ static void draw_icon(ibitmap *bmp, int x, int y, int size) {
     }
 }
 
+static void right_text(ifont *f, int color, int rx, int y, const char *s) {
+    SetFont(f, color);
+    DrawString(rx - StringWidth(s), y, s);
+}
+
+static int isqrt_i(int n) {
+    int r = 0;
+    while ((r + 1) * (r + 1) <= n) r++;
+    return r;
+}
+
+static void fill_circle(int cx, int cy, int r, int color) {
+    for (int dy = -r; dy <= r; dy++) {
+        int half = isqrt_i(r * r - dy * dy);
+        FillArea(cx - half, cy + dy, 2 * half + 1, 1, color);
+    }
+}
+
+static int days_in_month(int year, int mon) { /* mon 0..11 */
+    static const int dm[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int d = dm[mon];
+    if (mon == 1 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) d = 29;
+    return d;
+}
+
+static const char *wd_short[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};
+
+static void draw_calendar(const struct tm *t, int y0) {
+    int M = screen_w / 24;
+    int gw = screen_w - 2 * M;
+    int col_w = gw / 7;
+    char title[48];
+    snprintf(title, sizeof(title), "%s %d", month_names[t->tm_mon], t->tm_year + 1900);
+    center_text(font_value, BLACK, screen_w / 2, y0, title);
+
+    int hy = y0 + font_value->height + screen_h / 60;
+    for (int c = 0; c < 7; c++)
+        center_text(font_label, DGRAY, M + col_w * c + col_w / 2, hy, wd_short[c]);
+
+    /* Monday-first offset of the 1st of this month */
+    int wd_sun0 = (((t->tm_wday - (t->tm_mday - 1)) % 7) + 7) % 7;
+    int offset = (wd_sun0 + 6) % 7;
+    int ndays = days_in_month(t->tm_year + 1900, t->tm_mon);
+    int rows = (offset + ndays + 6) / 7;
+
+    int gy = hy + font_label->height + screen_h / 60;
+    int avail = screen_h - gy - screen_h / 40;
+    int row_h = avail / rows;
+    int max_row = col_w; /* don't let rows get taller than they are wide */
+    if (row_h > max_row) row_h = max_row;
+
+    for (int d = 1; d <= ndays; d++) {
+        int idx = offset + d - 1;
+        int r = idx / 7, c = idx % 7;
+        int ccx = M + col_w * c + col_w / 2;
+        int ccy = gy + row_h * r + row_h / 2;
+        char nb[8];
+        snprintf(nb, sizeof(nb), "%d", d);
+        if (d == t->tm_mday) {
+            int rad = row_h / 2 - 4;
+            if (rad > col_w / 2 - 4) rad = col_w / 2 - 4;
+            fill_circle(ccx, ccy, rad, BLACK);
+            center_text(font_tabs, WHITE, ccx, ccy - font_tabs->height / 2, nb);
+        } else {
+            center_text(font_tabs, BLACK, ccx, ccy - font_tabs->height / 2, nb);
+        }
+    }
+}
+
 static void draw_dashboard(int full) {
     time_t now = time(NULL);
     struct tm tmnow = *localtime(&now); /* copy: localtime() reuses its buffer */
     struct tm *t = &tmnow;
 
-    int top = panel_h;
-    int h = screen_h - top;
-    int cx = screen_w / 2;
-    FillArea(0, top, screen_w, h, WHITE);
+    int M = screen_w / 24;
+    int R = screen_w - M;
+    int h = screen_h;
+    FillArea(0, 0, screen_w, screen_h, WHITE);
 
-    /* place + date */
-    int y = top + h / 30;
-    center_text(font_place, BLACK, cx, y, loc_city);
-    y += font_place->height + 4;
+    /* header: date (left) | place + "Updated" (right) */
+    int y = h / 30;
     char datebuf[64];
     snprintf(datebuf, sizeof(datebuf), "%s, %d %s", weekday_names[t->tm_wday], t->tm_mday, month_names[t->tm_mon]);
-    center_text(font_tabs, DGRAY, cx, y, datebuf);
+    SetFont(font_place, BLACK);
+    DrawString(M, y, datebuf);
+    char upd[96];
+    if (weather_fetched_at > 0) {
+        struct tm ft = *localtime(&weather_fetched_at);
+        snprintf(upd, sizeof(upd), "%s  Updated %02d:%02d", loc_city, ft.tm_hour, ft.tm_min);
+    } else {
+        snprintf(upd, sizeof(upd), "%s  Connecting...", loc_city);
+    }
+    right_text(font_small, DGRAY, R, y + (font_place->height - font_small->height), upd);
+    y += font_place->height + h / 100;
+    DrawLine(M, y, R, y, BLACK);
+    y += h / 60;
 
-    /* time */
-    y += font_tabs->height + h / 40;
+    /* current weather (icon + temp, left) and time (right) */
     char timebuf[16];
     snprintf(timebuf, sizeof(timebuf), "%02d:%02d", t->tm_hour, t->tm_min);
-    center_text(font_time, BLACK, cx, y, timebuf);
-    y += font_time->height + h / 40;
+    right_text(font_time, BLACK, R, y, timebuf);
 
-    DrawLine(screen_w / 8, y, screen_w - screen_w / 8, y, BLACK);
-    y += h / 40;
-
-    /* current weather: icon + big temperature */
+    int row_top = y;
     if (weather_code == -1) {
-        center_text(font_label, BLACK, cx, y + h / 20, "Weather unavailable");
-        y += h / 8;
+        SetFont(font_label, BLACK);
+        DrawString(M, row_top + h / 30, "Weather unavailable");
+        y = row_top + font_time->height;
     } else {
-        int idx = icon_for(weather_code, t->tm_hour);
         int isz = 120;
-        int tw;
+        int idx = icon_for(weather_code, t->tm_hour);
+        draw_icon(icon_big[idx], M, row_top + (font_temp_big->height - isz) / 2 + 6, isz);
         char tbuf[16];
         snprintf(tbuf, sizeof(tbuf), "%.0f", weather_temp);
         SetFont(font_temp_big, BLACK);
-        tw = StringWidth(tbuf);
-        int gap = 20;
-        int total = isz + gap + tw;
-        int x0 = cx - total / 2;
-        draw_icon(icon_big[idx], x0, y, isz);
-        DrawString(x0 + isz + gap, y + (isz - font_temp_big->height) / 2, tbuf);
-        y += isz + 6;
-        center_text(font_label, BLACK, cx, y, weather_code_text(weather_code));
-        y += font_label->height + h / 40;
+        DrawString(M + isz + 10, row_top, tbuf);
+        int ly = row_top + (font_time->height > font_temp_big->height ? font_time->height : font_temp_big->height) + 4;
+        SetFont(font_label, DGRAY);
+        DrawString(M + isz + 10, ly, weather_code_text(weather_code));
+        y = ly + font_label->height + h / 60;
 
         if (have_daily) {
             char buf[48];
             snprintf(buf, sizeof(buf), "Today  %.0f / %.0f", today_max, today_min);
-            center_text(font_value, BLACK, cx, y, buf);
-            y += font_value->height + 4;
+            SetFont(font_label, BLACK);
+            DrawString(M, y, buf);
             snprintf(buf, sizeof(buf), "Tomorrow  %.0f / %.0f", tomorrow_max, tomorrow_min);
-            center_text(font_value, DGRAY, cx, y, buf);
-            y += font_value->height + h / 40;
-        }
-
-        /* hourly strip: next HOURS_SHOWN hours */
-        if (hourly_count > 0) {
-            DrawLine(screen_w / 8, y, screen_w - screen_w / 8, y, LGRAY);
-            y += h / 60;
-            int col_w = screen_w / HOURS_SHOWN;
-            for (int i = 0; i < HOURS_SHOWN; i++) {
-                int hi = t->tm_hour + 1 + i - hourly_start_hour;
-                if (hi < 0 || hi >= hourly_count) continue;
-                int ccx = col_w * i + col_w / 2;
-                char hb[16];
-                snprintf(hb, sizeof(hb), "%02d:00", (t->tm_hour + 1 + i) % 24);
-                center_text(font_small, DGRAY, ccx, y, hb);
-                int ii = icon_for(hourly_code[hi], (t->tm_hour + 1 + i) % 24);
-                draw_icon(icon_small[ii], ccx - 24, y + font_small->height + 2, 48);
-                char tb[16];
-                snprintf(tb, sizeof(tb), "%.0f", hourly_temp[hi]);
-                center_text(font_value, BLACK, ccx, y + font_small->height + 54, tb);
-            }
+            right_text(font_label, BLACK, R, y, buf);
+            y += font_label->height + h / 80;
         }
     }
+    DrawLine(M, y, R, y, BLACK);
+    y += h / 80;
 
-    /* footer */
-    if (weather_fetched_at > 0) {
-        struct tm ft = *localtime(&weather_fetched_at);
-        char agobuf[48];
-        snprintf(agobuf, sizeof(agobuf), "Updated %02d:%02d", ft.tm_hour, ft.tm_min);
-        center_text(font_small, DGRAY, cx, screen_h - font_small->height - 6, agobuf);
-    } else {
-        center_text(font_small, DGRAY, cx, screen_h - font_small->height - 6, "Connecting...");
+    /* hourly strip: next HOURS_SHOWN hours (icon, time, temp) */
+    if (weather_code != -1 && hourly_count > 0) {
+        int col_w = (R - M) / HOURS_SHOWN;
+        for (int i = 0; i < HOURS_SHOWN; i++) {
+            int hr = (t->tm_hour + 1 + i) % 24;
+            int hi = t->tm_hour + 1 + i - hourly_start_hour;
+            if (hi < 0 || hi >= hourly_count) continue;
+            int ccx = M + col_w * i + col_w / 2;
+            draw_icon(icon_small[icon_for(hourly_code[hi], hr)], ccx - 24, y, 48);
+            char hb[16];
+            snprintf(hb, sizeof(hb), "%02d:00", hr);
+            center_text(font_small, DGRAY, ccx, y + 52, hb);
+            char tb[16];
+            snprintf(tb, sizeof(tb), "%.0f", hourly_temp[hi]);
+            center_text(font_label, BLACK, ccx, y + 52 + font_small->height + 4, tb);
+        }
+        y += 52 + font_small->height + 4 + font_label->height + h / 80;
+        DrawLine(M, y, R, y, BLACK);
+        y += h / 40;
     }
+
+    draw_calendar(t, y);
 
     if (full) {
         FullUpdate();
@@ -574,8 +640,8 @@ static int main_handler(int type, int par1, int par2) {
             screen_h = ScreenHeight();
             open_fonts();
             load_icons();
-            SetPanelType(PANEL_ENABLED);
-            panel_h = PanelHeight();
+            SetPanelType(PANEL_DISABLED); /* hide the system top bar */
+            panel_h = 0;
 
             load_location_cache();
             load_weather_cache();
@@ -592,7 +658,7 @@ static int main_handler(int type, int par1, int par2) {
             screen_w = ScreenWidth();
             screen_h = ScreenHeight();
             open_fonts();
-            panel_h = PanelHeight();
+            panel_h = 0;
             draw_dashboard(1);
             break;
         case EVT_SHOW:
