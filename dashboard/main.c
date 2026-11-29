@@ -79,7 +79,7 @@ static int hourly_code[HOURLY_MAX];
 static int hourly_day[HOURLY_MAX];
 static time_t loc_attempt_at = 0, weather_attempt_at = 0;
 /* self-update: the build publishes dashboard.app + version.txt on the "release" branch */
-#define UPDATE_BASE "https://raw.githubusercontent.com/IlyaNohin4/pocketbook-apps/release/"
+#define UPDATE_BASE "https://raw.githubusercontent.com/IlyaNohin4/pocketbook-dashboard/release/"
 #define UPDATE_MAX_BYTES (2 * 1024 * 1024)
 static char self_path[256] = "";
 static long update_checked_hour = -1;
