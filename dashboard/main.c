@@ -519,6 +519,7 @@ static void draw_calendar(const struct tm *t, int y0) {
 
 static void draw_dashboard(int full) {
     time_t now = time(NULL);
+    logmsg("draw: full=%d fetched_at=%ld ok=%d", full, (long)weather_fetched_at, weather_last_ok);
     struct tm tmnow = *localtime(&now); /* copy: localtime() reuses its buffer */
     struct tm *t = &tmnow;
 
@@ -675,7 +676,7 @@ static void tick() {
     draw_dashboard(new_slot);
 
     /* refresh weather AFTER drawing so the clock never waits for the network */
-    if (refresh_data(0)) draw_dashboard(0);
+    if (refresh_data(0)) draw_dashboard(1); /* new data -> full refresh so every label repaints */
 
     schedule_next_tick();
 }
@@ -701,14 +702,14 @@ static int main_handler(int type, int par1, int par2) {
             load_weather_cache();
             draw_dashboard(1); /* time + cached weather immediately */
 
-            if (refresh_data(1)) draw_dashboard(0); /* app start: refresh even if the cache is < 55 min old */
+            if (refresh_data(1)) draw_dashboard(1); /* app start: refresh even if the cache is < 55 min old */
 
             schedule_next_tick();
             logmsg("EVT_INIT: done");
             break;
         case EVT_SHOW:
             draw_dashboard(1); /* returning to the app / waking up: clean full refresh */
-            if (refresh_data(0)) draw_dashboard(0);
+            if (refresh_data(0)) draw_dashboard(1); /* new data -> full refresh so every label repaints */
             schedule_next_tick(); /* the timer may not have survived sleep; re-arm (no duplicates) */
             break;
         case EVT_KEYPRESS:
