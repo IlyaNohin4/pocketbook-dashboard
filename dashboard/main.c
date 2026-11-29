@@ -56,11 +56,11 @@ static time_t loc_fetched_at = 0;
 #define START_REFRESH_SEC (3 * 60) /* on app start refresh weather if the cache is older than this */
 #define START_GEO_SEC (6 * 3600)
 #define RETRY_SEC (5 * 60) /* after a failed/attempted fetch, wait this long before trying again */
-#define WEATHER_REFRESH_SEC (55 * 60) /* ~hourly; 55 min so the :00 tick always sees it as stale */
+#define WEATHER_REFRESH_SEC (65 * 60) /* safety net; normally the weather refreshes when a new clock hour starts */
 #define ICON_DIR "/mnt/ext1/applications/dashboard_icons/"
 #define HOURLY_MAX 48
 #define HOURS_SHOWN 8
-#define FULL_REFRESH_MIN 15 /* full e-ink refresh every N minutes (:00, :15, :30, :45) to clear ghosting */
+#define FULL_REFRESH_MIN 60 /* full e-ink refresh every N minutes; 60 = once per hour, at :00 */
 
 static double weather_temp = 0;
 static int weather_code = -1; /* -1 = no data yet */
@@ -640,6 +640,12 @@ static void schedule_next_tick() {
     SetHardTimer("dashboard_tick", tick, ms);
 }
 
+/* local calendar hour a timestamp falls into */
+static long hour_id(time_t ts) {
+    struct tm tm = *localtime(&ts);
+    return ((long)tm.tm_year * 10000L + tm.tm_yday * 24L + tm.tm_hour);
+}
+
 /* location (daily) + weather (~hourly); blocking, so call after drawing.
    Failed attempts are retried only every RETRY_SEC, not every minute. */
 static int refresh_data(int at_start) {
@@ -652,7 +658,13 @@ static int refresh_data(int at_start) {
         did = 1;
     }
     now = time(NULL);
-    if ((weather_fetched_at == 0 || now - weather_fetched_at >= (at_start ? START_REFRESH_SEC : WEATHER_REFRESH_SEC)) &&
+    /* weather is due when a new clock hour has started (so it refreshes right at hh:00),
+       or, at app start, when the cache is older than START_REFRESH_SEC */
+    int weather_due = (weather_fetched_at == 0 || now < weather_fetched_at ||
+                       hour_id(now) != hour_id(weather_fetched_at) ||
+                       now - weather_fetched_at >= WEATHER_REFRESH_SEC ||
+                       (at_start && now - weather_fetched_at >= START_REFRESH_SEC));
+    if (weather_due &&
         (weather_attempt_at == 0 || now - weather_attempt_at >= RETRY_SEC || now < weather_attempt_at)) {
         weather_attempt_at = now;
         fetch_weather();
@@ -670,13 +682,23 @@ static void tick() {
     time_t now = time(NULL);
     struct tm tmnow = *localtime(&now);
 
-    /* full e-ink refresh on the first tick of every FULL_REFRESH_MIN slot
-       (:00, :15, :30, :45); partial refresh for the other minutes */
+    /* New slot (with FULL_REFRESH_MIN=60: the first tick of a new hour, i.e. hh:00):
+       fetch the fresh data FIRST, then do ONE full e-ink refresh that shows both the
+       new time and the new data. Other minutes: quick partial refresh of the clock. */
     int new_slot = (hour_key(&tmnow) != last_full_key);
-    draw_dashboard(new_slot);
-
-    /* refresh weather AFTER drawing so the clock never waits for the network */
-    if (refresh_data(0)) draw_dashboard(1); /* new data -> full refresh so every label repaints */
+    if (new_slot) {
+        refresh_data(0);
+        draw_dashboard(1);
+    } else {
+        draw_dashboard(0);
+        /* retry after a failed fetch, etc.; only repaint fully if new data actually arrived */
+        time_t before = weather_fetched_at;
+        int ok_before = weather_last_ok;
+        if (refresh_data(0)) {
+            if (weather_fetched_at != before) draw_dashboard(1);       /* new data arrived */
+            else if (weather_last_ok != ok_before) draw_dashboard(0);  /* only the "(no connection)" note changed */
+        }
+    }
 
     schedule_next_tick();
 }
